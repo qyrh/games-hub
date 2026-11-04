@@ -1,0 +1,515 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#0a2a25">
+<title>德州扑克 · 蒙特卡洛AI</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230f4038'/%3E%3Ctext x='32' y='45' font-size='34' text-anchor='middle' fill='%23f0c674'%3E💰%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="assets/style.css">
+<style>
+.card { display: inline-flex; flex-direction: column; align-items: center; justify-content: center; width: 46px; height: 64px; border-radius: 7px; background: linear-gradient(160deg,#fff,#f0ece0); box-shadow: var(--sh-1); margin: 2px; font-weight: 800; font-size: 17px; user-select: none; }
+.card.red { color: #c0392b; }
+.card.black { color: #222; }
+.card.back { background: repeating-linear-gradient(45deg, #2a5e8c, #2a5e8c 4px, #1d486e 4px, #1d486e 8px); color: transparent; }
+.card.mini { width: 32px; height: 46px; font-size: 13px; margin: 1px; }
+#table { width: 100%; max-width: 480px; aspect-ratio: 2/1; border-radius: 50%; background: radial-gradient(ellipse at center, #1e7a5f, #0f4038 75%); border: 6px solid #5a4020; box-shadow: var(--sh-2); position: relative; margin: 4px auto; }
+.seat { position: absolute; background: rgba(0,0,0,.35); border: 1px solid var(--line); border-radius: 10px; padding: 4px 8px; font-size: 12px; text-align: center; min-width: 86px; }
+.seat .nm { color: var(--ink-2); }
+.seat .ch { color: var(--gold); font-weight: 700; }
+.seat.act { border-color: var(--gold); box-shadow: 0 0 10px rgba(240,198,116,.4); }
+.seat .hole { display: flex; justify-content: center; gap: 1px; margin-top: 2px; }
+#potBox { position: absolute; left: 50%; top: 38%; transform: translate(-50%,-50%); text-align: center; color: var(--gold); font-weight: 700; }
+#community { position: absolute; left: 50%; top: 62%; transform: translate(-50%,-50%); display: flex; gap: 3px; }
+.ctl { display: flex; gap: 6px; align-items: center; justify-content: center; flex-wrap: wrap; margin-top: 6px; }
+.log { font-size: 11.5px; color: var(--ink-3); text-align: center; min-height: 16px; margin-top: 2px; }
+input[type=range] { width: 130px; }
+</style>
+</head>
+<body>
+<script src="assets/common.js"></script>
+<script>
+'use strict';
+/* ================= 德州扑克引擎 =================
+   牌 id 0..51：suit=id/13 (0♠1♥2♣3♦)，rank = id%13+2（2..14） */
+const SUITS = ['♠', '♥', '♣', '♦'];
+const RANK_TXT = ['2', '3', '4', '5', '6', '7', '8', '9', 'T', 'J', 'Q', 'K', 'A'];
+function rankOf(c) { return c % 13 + 2; }
+function suitOf(c) { return (c / 13) | 0; }
+function cardText(c) { return RANK_TXT[c % 13]; }
+function isRed(c) { const s = suitOf(c); return s === 1 || s === 3; }
+function handName(v) {
+  const cat = Math.floor(v / 1e10);
+  return ['高牌', '一对', '两对', '三条', '顺子', '同花', '葫芦', '四条', '同花顺'][cat];
+}
+
+/* 7 张牌力评估（位运算，返回打包数值，大者强） */
+function evaluate7(cards) {
+  const rc = new Uint8Array(15), sc = [0, 0, 0, 0];
+  const smask = [0, 0, 0, 0];
+  let mask = 0;
+  for (const c of cards) {
+    const r = rankOf(c), s = suitOf(c);
+    rc[r]++; sc[s]++; smask[s] |= 1 << r; mask |= 1 << r;
+  }
+  const straightHigh = m => {
+    for (let hi = 14; hi >= 5; hi--) {
+      const need = (1 << hi) | (1 << hi - 1) | (1 << hi - 2) | (1 << hi - 3) | (1 << hi - 4);
+      if ((m & need) === need) return hi;
+    }
+    if ((m & 0x403c) === 0x403c) return 5;   // A2345（bit2..bit5 + bit14）
+    return 0;
+  };
+  let flushSuit = -1;
+  for (let s = 0; s < 4; s++) if (sc[s] >= 5) flushSuit = s;
+  if (flushSuit >= 0) {
+    const sh = straightHigh(smask[flushSuit]);
+    if (sh) return 8e10 + sh;
+  }
+  const quads = [], trips = [], pairs = [];
+  for (let r = 14; r >= 2; r--) {
+    if (rc[r] === 4) quads.push(r);
+    else if (rc[r] === 3) trips.push(r);
+    else if (rc[r] === 2) pairs.push(r);
+  }
+  if (quads.length) {
+    let kicker = 0;
+    for (let r = 14; r >= 2; r--) if (rc[r] > 0 && r !== quads[0]) { kicker = r; break; }
+    return 7e10 + quads[0] * 1e8 + kicker;
+  }
+  if (trips.length >= 2) return 6e10 + trips[0] * 1e8 + trips[1] * 1e6;
+  if (trips.length === 1 && pairs.length >= 1) return 6e10 + trips[0] * 1e8 + pairs[0] * 1e6;
+  if (flushSuit >= 0) {
+    const rs = [];
+    for (let r = 14; r >= 2 && rs.length < 5; r--) if (smask[flushSuit] & (1 << r)) rs.push(r);
+    return 5e10 + rs.reduce((a, r, i) => a + r * Math.pow(10, 4 - i * 2), 0) * 1e2;
+  }
+  const sh = straightHigh(mask);
+  if (sh) return 4e10 + sh;
+  if (trips.length) {
+    const ks = [];
+    for (let r = 14; r >= 2 && ks.length < 2; r--) if (rc[r] > 0 && r !== trips[0]) ks.push(r);
+    return 3e10 + trips[0] * 1e8 + ks[0] * 1e6 + ks[1] * 1e4;
+  }
+  if (pairs.length >= 2) {
+    const ks = [];
+    for (let r = 14; r >= 2 && ks.length; r--) {}
+    let kicker = 0;
+    for (let r = 14; r >= 2; r--) if (rc[r] === 1) { kicker = r; break; }
+    return 2e10 + pairs[0] * 1e8 + pairs[1] * 1e6 + kicker * 1e4;
+  }
+  if (pairs.length === 1) {
+    const ks = [];
+    for (let r = 14; r >= 2 && ks.length < 3; r--) if (rc[r] === 1) ks.push(r);
+    return 1e10 + pairs[0] * 1e8 + ks[0] * 1e6 + ks[1] * 1e4 + ks[2] * 1e2;
+  }
+  const hs = [];
+  for (let r = 14; r >= 2 && hs.length < 5; r--) if (rc[r] === 1) hs.push(r);
+  return hs.reduce((a, r, i) => a + r * Math.pow(10, 6 - i * 2), 0);
+}
+
+/* 蒙特卡洛胜率：hole 2 张 + 已知公共牌 vs 随机对手 */
+function equityMC(hole, community, samples) {
+  samples = samples || 400;
+  const known = new Set([...hole, ...community]);
+  const deck = [];
+  for (let i = 0; i < 52; i++) if (!known.has(i)) deck.push(i);
+  let win = 0, tie = 0;
+  const need = 5 - community.length;
+  for (let s = 0; s < samples; s++) {
+    /* 随机对手 2 张 + 补全公共牌 */
+    const idx = [];
+    const used = new Set();
+    while (idx.length < need + 2) {
+      const j = Math.floor(C.rand() * deck.length);
+      if (used.has(j)) continue;
+      used.add(j); idx.push(deck[j]);
+    }
+    const oppHole = idx.slice(0, 2);
+    const board = community.concat(idx.slice(2, 2 + need));
+    const my = evaluate7(hole.concat(board));
+    const op = evaluate7(oppHole.concat(board));
+    if (my > op) win++;
+    else if (my === op) tie++;
+  }
+  return (win + tie / 2) / samples;
+}
+
+/* ================= 牌桌流程 ================= */
+const SB = 5, BB = 10, START_CHIPS = 1000;
+function newTable(nPlayers) {
+  nPlayers = nPlayers || 4;
+  const deck = [];
+  for (let i = 0; i < 52; i++) deck.push(i);
+  C.shuffle(deck);
+  return {
+    n: nPlayers, deck, deckIdx: 0,
+    holes: Array.from({ length: nPlayers }, (_, i) => [deck[i * 2], deck[i * 2 + 1]]),
+    community: [],
+    chips: Array(nPlayers).fill(START_CHIPS),
+    bets: Array(nPlayers).fill(0),
+    folded: Array(nPlayers).fill(false),
+    allin: Array(nPlayers).fill(false),
+    pot: 0, turn: 0, dealer: 0, stage: 0,   // 0 pre-flop 1 flop 2 turn 3 river
+    currentBet: 0, minRaise: BB, lastAggr: -1, over: false, showdown: false
+  };
+}
+function drawCard(t) { return t.deck[t.deckIdx++]; }
+function postBlinds(t) {
+  const sb = (t.dealer + 1) % t.n, bb = (t.dealer + 2) % t.n;
+  t.bets[sb] = Math.min(SB, t.chips[sb]); t.chips[sb] -= t.bets[sb];
+  t.bets[bb] = Math.min(BB, t.chips[bb]); t.chips[bb] -= t.bets[bb];
+  t.currentBet = BB; t.minRaise = BB;
+  t.turn = t.n === 2 ? sb : (t.dealer + 3) % t.n;
+  t.lastAggr = bb;
+}
+function activePlayers(t) { let n = 0; for (let i = 0; i < t.n; i++) if (!t.folded[i]) n++; return n; }
+function toCall(t, p) { return t.currentBet - t.bets[p]; }
+function canAct(t, p) { return !t.folded[p] && !t.over && t.chips[p] > 0; }
+
+/* 动作 */
+function doFold(t, p) { t.folded[p] = true; }
+function doCall(t, p) {
+  const need = Math.min(toCall(t, p), t.chips[p]);
+  t.chips[p] -= need; t.bets[p] += need;
+  if (t.chips[p] === 0) t.allin[p] = true;
+}
+function doRaise(t, p, amount) {   // 加注到 amount（总下注额）
+  const add = Math.min(amount - t.bets[p], t.chips[p]);
+  t.chips[p] -= add; t.bets[p] += add;
+  if (amount > t.currentBet) { t.minRaise = Math.max(t.minRaise, amount - t.currentBet); t.currentBet = amount; t.lastAggr = p; }
+  if (t.chips[p] === 0) t.allin[p] = true;
+}
+function collectBets(t) {
+  for (let i = 0; i < t.n; i++) { t.pot += t.bets[i]; t.bets[i] = 0; }
+  t.currentBet = 0; t.minRaise = BB; t.lastAggr = -1;
+}
+function nextStreet(t) {
+  collectBets(t);
+  if (activePlayers(t) <= 1) return endHand(t);
+  const anyCanAct = t.folded.some((f, i) => !f && t.chips[i] > 0);
+  if (t.stage === 3 || !anyCanAct) { t.showdown = true; return endHand(t); }
+  t.stage++;
+  if (t.stage === 1) { t.community.push(drawCard(t), drawCard(t), drawCard(t)); }
+  else t.community.push(drawCard(t));
+  /* 轮到第一个可行动者 */
+  let p = (t.dealer + 1) % t.n, g = 0;
+  while (g++ < t.n && (t.folded[p] || t.chips[p] === 0)) p = (p + 1) % t.n;
+  t.turn = p;
+  if (t.chips[p] > 0 && !t.folded[p]) t.lastAggr = -1;
+}
+function advanceTurn(t) {
+  let p = (t.turn + 1) % t.n, g = 0;
+  while (g++ < t.n && (t.folded[p] || t.chips[p] === 0)) p = (p + 1) % t.n;
+  if (p === t.lastAggr && t.bets[p] === t.currentBet && t.stage >= 0 && everyoneMatched(t)) return nextStreet(t);
+  if (t.bets[t.lastAggr] === t.currentBet && everyoneMatched(t)) return nextStreet(t);
+  t.turn = p;
+}
+function everyoneMatched(t) {
+  for (let i = 0; i < t.n; i++) {
+    if (t.folded[i] || t.chips[i] === 0) continue;
+    if (t.bets[i] !== t.currentBet) return false;
+  }
+  return true;
+}
+function endHand(t) {
+  collectBets(t);
+  t.over = true;
+  const alive = [];
+  for (let i = 0; i < t.n; i++) if (!t.folded[i]) alive.push(i);
+  if (alive.length === 1) { t.chips[alive[0]] += t.pot; t.winner = alive; t.pot = 0; return; }
+  /* 摊牌 */
+  const best = alive.map(p => ({ p, v: evaluate7(t.holes[p].concat(t.community)) })).sort((a, b) => b.v - a.v);
+  const winners = best.filter(x => x.v === best[0].v).map(x => x.p);
+  const share = Math.floor(t.pot / winners.length);
+  for (const w of winners) t.chips[w] += share;
+  t.pot = 0;
+  t.winner = winners;
+  t.showdown = true;
+}
+
+/* ================= AI 决策 ================= */
+function aiDecide(t, p, smart) {
+  const samples = smart === 'master' ? 700 : smart === 'hard' ? 400 : 200;
+  const eq = equityMC(t.holes[p], t.community, samples);
+  const need = toCall(t, p);
+  const potAfter = t.pot + t.bets.reduce((a, b) => a + b, 0) + need;
+  const potOdds = need > 0 ? need / (potAfter) : 0;
+  const rand = C.rand();
+  const aggression = smart === 'master' ? 0.5 : smart === 'hard' ? 0.4 : 0.3;
+  if (need === 0) {
+    /* check or bet */
+    const wantBet = eq > 0.62 || (eq > 0.38 && rand < aggression * 0.5);
+    if (wantBet) {
+      const scale = eq > 0.85 ? 1 : eq > 0.7 ? 0.66 : 0.5;
+      let amt = Math.max(BB, Math.round((t.pot + t.bets.reduce((a, b) => a + b, 0)) * scale / 5) * 5);
+      amt = Math.min(amt, t.bets[p] + t.chips[p]);
+      if (amt <= t.bets[p]) return { act: 'check' };
+      return { act: 'raise', to: amt };
+    }
+    return { act: 'check' };
+  }
+  /* 面对下注 */
+  if (eq > potOdds + 0.18) {
+    /* 强牌：加注或跟 */
+    if (eq > 0.75 && rand < 0.6) {
+      let amt = t.currentBet + t.minRaise * (eq > 0.88 ? 3 : 2);
+      amt = Math.min(amt, t.bets[p] + t.chips[p]);
+      if (amt > t.currentBet) return { act: 'raise', to: amt };
+    }
+    return { act: 'call' };
+  }
+  if (eq > potOdds + 0.03) {
+    /* 边缘：混合跟/弃 */
+    if (rand < 0.7 || need <= BB) return { act: 'call' };
+    return { act: 'fold' };
+  }
+  /* 诈唬偶尔 raise */
+  if (rand < aggression * 0.15 && t.chips[p] > t.currentBet * 4) {
+    const amt = t.currentBet + t.minRaise * 2;
+    if (amt <= t.bets[p] + t.chips[p]) return { act: 'raise', to: amt };
+  }
+  return { act: 'fold' };
+}
+
+/* ================= UI ================= */
+const shell = C.shell({ title: '德州扑克 · 4人桌', barActions: [
+  { label: '🔊', onClick: e => { const m = C.sfx.toggle(); e.target.textContent = m ? '🔇' : '🔊'; } },
+  { label: '规则', onClick: showRules }
+]});
+let table = null, busy = false, mode = 'free', puzzle = null;
+let diffKey = C.store.get('hm.diff', 'hard');
+const tableEl = C.h('div', { id: 'table' });
+const potBox = C.h('div', { id: 'potBox' });
+const community = C.h('div', { id: 'community' });
+tableEl.append(potBox, community);
+const holeRow = C.h('div', { style: 'display:flex;justify-content:center;min-height:70px;margin-top:4px' });
+const ctl = C.h('div', { class: 'ctl' });
+const logEl = C.h('div', { class: 'log' });
+const slider = C.h('input', { type: 'range', min: BB, max: 500, value: 40 });
+const sliderVal = C.h('span', { style: 'color:var(--gold);font-weight:700;min-width:3.2em' });
+slider.addEventListener('input', () => { sliderVal.textContent = slider.value; });
+shell.main.append(tableEl, holeRow, ctl, logEl);
+
+function cardEl(c, mini, back) {
+  if (back) return C.h('div', { class: `card back${mini ? ' mini' : ''}` });
+  const el = C.h('div', { class: `card ${isRed(c) ? 'red' : 'black'}${mini ? ' mini' : ''}` });
+  el.innerHTML = `<div>${cardText(c)}</div><div style="font-size:11px;font-weight:400">${SUITS[suitOf(c)]}</div>`;
+  return el;
+}
+const SEAT_POS = n => n === 4
+  ? [[50, 88], [8, 30], [50, 4], [78, 30]]
+  : n === 3 ? [[50, 88], [12, 18], [76, 18]] : [[50, 88], [50, 6]];
+function render() {
+  if (!table) return;
+  tableEl.textContent = '';
+  tableEl.append(potBox, community);
+  const pos = SEAT_POS(table.n);
+  for (let i = 0; i < table.n; i++) {
+    const [l, tp] = pos[i];
+    const seat = C.h('div', { class: 'seat' + (table.turn === i && !table.over ? ' act' : '') });
+    seat.style.left = `calc(${l}% - 43px)`;
+    seat.style.top = `${tp}%`;
+    const nm = i === 0 ? '你' : `AI ${i}`;
+    seat.appendChild(C.h('div', { class: 'nm', text: `${nm}${i === table.dealer ? ' ⬤' : ''}${table.folded[i] ? ' 弃牌' : ''}${table.allin[i] ? ' 全下' : ''}` }));
+    seat.appendChild(C.h('div', { class: 'ch', text: table.chips[i] + (table.bets[i] ? ` (下注${table.bets[i]})` : '') }));
+    const hole = C.h('div', { class: 'hole' });
+    if (i === 0 || table.showdown) { for (const c of table.holes[i]) hole.appendChild(cardEl(c, true, table.folded[i] && !table.showdown)); }
+    else hole.appendChild(cardEl(0, true, true)), hole.appendChild(cardEl(0, true, true));
+    seat.appendChild(hole);
+    tableEl.appendChild(seat);
+  }
+  potBox.innerHTML = `底池<br>${table.pot + table.bets.reduce((a, b) => a + b, 0)}`;
+  community.textContent = '';
+  for (const c of table.community) community.appendChild(cardEl(c, true));
+  holeRow.textContent = '';
+  for (const c of table.holes[0]) holeRow.appendChild(cardEl(c));
+  renderCtl();
+}
+function renderCtl() {
+  ctl.textContent = '';
+  if (!table || table.over || busy || table.turn !== 0 || table.folded[0] || mode === 'puzzle') return;
+  const need = toCall(table, 0);
+  if (need > 0) {
+    ctl.appendChild(C.h('button', { class: 'btn danger sm', text: `弃牌`, onclick: () => humanAct({ act: 'fold' }) }));
+    ctl.appendChild(C.h('button', { class: 'btn sm', text: `跟 ${Math.min(need, table.chips[0])}`, onclick: () => humanAct({ act: 'call' }) }));
+    const maxTo = table.bets[0] + table.chips[0];
+    slider.min = Math.min(table.currentBet + table.minRaise, maxTo);
+    slider.max = maxTo;
+    slider.value = +slider.min;
+    sliderVal.textContent = slider.value;
+    ctl.append(slider, sliderVal);
+    ctl.appendChild(C.h('button', { class: 'btn primary sm', text: '加注', onclick: () => humanAct({ act: 'raise', to: +slider.value }) }));
+  } else {
+    ctl.appendChild(C.h('button', { class: 'btn sm', text: '过牌', onclick: () => humanAct({ act: 'check' }) }));
+    const maxTo = table.bets[0] + table.chips[0];
+    slider.min = Math.min(BB, maxTo);
+    slider.max = maxTo;
+    slider.value = Math.min(BB * 3, maxTo);
+    sliderVal.textContent = slider.value;
+    ctl.append(slider, sliderVal);
+    ctl.appendChild(C.h('button', { class: 'btn primary sm', text: '下注', onclick: () => humanAct({ act: 'raise', to: +slider.value }) }));
+    ctl.appendChild(C.h('button', { class: 'btn sm', text: '全下', onclick: () => humanAct({ act: 'raise', to: maxTo }) }));
+  }
+}
+function log(t) { logEl.textContent = t; }
+function humanAct(a) {
+  if (busy || table.over || table.turn !== 0) return;
+  doAct(0, a);
+}
+function doAct(p, a) {
+  const nm = p === 0 ? '你' : `AI${p}`;
+  if (a.act === 'fold') { doFold(table, p); log(`${nm} 弃牌`); }
+  else if (a.act === 'call') { doCall(table, p); log(`${nm} 跟注`); }
+  else if (a.act === 'check') { log(`${nm} 过牌`); }
+  else if (a.act === 'raise') { doRaise(table, p, a.to); log(`${nm} ${table.currentBet === a.to ? '加注到' : '下注'} ${a.to}`); }
+  C.sfx.click();
+  if (activePlayers(table) <= 1) { endHand(table); render(); return onEnd(); }
+  if (everyoneMatched(table) && (table.lastAggr === p || table.lastAggr === -1)) { nextStreet(table); render(); if (!table.over) setTimeout(botTurn, 500); else onEnd(); return; }
+  if (table.over) { render(); onEnd(); return; }
+  advanceTurn(table);
+  render();
+  if (table.turn !== 0) setTimeout(botTurn, 400 + C.rand() * 500);
+  else renderCtl();
+}
+function botTurn() {
+  if (table.over) return;
+  const p = table.turn;
+  if (p === 0) { renderCtl(); return; }
+  if (table.folded[p] || table.chips[p] === 0) { advanceTurn(table); render(); if (table.turn !== 0) setTimeout(botTurn, 200); return; }
+  const a = aiDecide(table, p, diffKey);
+  doAct(p, a);
+}
+function onEnd() {
+  const win = table.winner.includes(0);
+  table.showdown = true;
+  render();
+  let detail = '';
+  if (table.showdown && table.winner.length) {
+    const w = table.winner[0];
+    detail = `<p style="text-align:center">${table.winner.length > 1 ? '平分底池' : (w === 0 ? '你' : `AI${w}`) + ' 赢得底池'}${table.community.length ? ' · 最佳牌：' + handName(evaluate7(table.holes[w].concat(table.community))) : ''}</p>`;
+  }
+  log(win ? '🎉 你赢下这一局！' : '本局 AI 获胜');
+  if (table.chips[0] <= 0 || table.chips.slice(1).every(c => c <= 0)) {
+    C.result({ win, title: win ? '🎉 桌面清盘胜利！' : '💀 筹码耗尽', detail, again: newGame });
+  } else {
+    C.toast(win ? '🎉 赢下底池' : 'AI 赢得底池');
+    setTimeout(nextHand, 1400);
+  }
+}
+function nextHand() {
+  table.dealer = (table.dealer + 1) % table.n;
+  const chips = table.chips.slice();
+  table = newTable(table.n);
+  table.chips = chips.map(c => Math.max(c, 0));
+  /* 破产者补记为观战? 简化：全部继续（含 0 筹码者自动 allin 0） */
+  postBlinds(table);
+  log('新一局 · 盲注 5/10');
+  render();
+  if (table.turn !== 0) setTimeout(botTurn, 600);
+}
+function refreshActions() {
+  shell.actions.textContent = '';
+  shell.actions.appendChild(C.h('button', { class: 'btn primary', text: '新牌局', onclick: newGame }));
+  if (mode === 'free') shell.actions.appendChild(C.h('button', { class: 'btn', text: '河牌决策题', onclick: () => startPuzzle(C.store.get('hm.pzLevel', 1)) }));
+  else {
+    shell.actions.appendChild(C.h('button', { class: 'btn', text: '换一题', onclick: () => startPuzzle(puzzle.level) }));
+    shell.actions.appendChild(C.h('button', { class: 'btn', text: '下一关', onclick: () => startPuzzle(puzzle.level + 1) }));
+    shell.actions.appendChild(C.h('button', { class: 'btn ghost', text: '返回牌桌', onclick: newGame }));
+  }
+  shell.actions.appendChild(C.h('button', { class: 'btn ghost', text: `AI·${{ easy: '休闲', hard: '凶悍', master: '鲨鱼' }[diffKey]}`, onclick: () => {
+    const keys = ['easy', 'hard', 'master'];
+    diffKey = keys[(keys.indexOf(diffKey) + 1) % 3];
+    C.store.set('hm.diff', diffKey);
+    C.toast('AI 风格：' + { easy: '休闲', hard: '凶悍', master: '鲨鱼' }[diffKey]);
+    refreshActions();
+  } }));
+}
+function newGame() {
+  mode = 'free'; puzzle = null;
+  table = newTable(4);
+  postBlinds(table);
+  refreshActions(); render();
+  log('盲注 5/10 · 你在下方');
+  if (table.turn !== 0) setTimeout(botTurn, 700);
+}
+
+/* ================= 河牌决策残局 =================
+   给定河牌局面：你的牌 + 公共牌 5 张 + 底池 + 对手全下额 →
+   精确 equity（对手随机范围）→ 决策 call/fold */
+async function genPuzzle(level) {
+  const t0 = C.now();
+  for (let tries = 0; tries < 40 && C.now() - t0 < 9000; tries++) {
+    await C.sleep(0);
+    const pz = buildSpot(level);
+    if (!pz) continue;
+    /* 精确 equity：对手范围 = 任意两张（蒙特卡洛大样本） */
+    const eq = equityMC(pz.hole, pz.community, 3000);
+    const pot = pz.pot, call = pz.call;
+    const evCall = eq * (pot + call) - (1 - eq) * call;
+    const margin = 0.06 + 0.012 * level;
+    if (eq > 0.5 + margin && evCall > pot * 0.15) { pz.answer = 'call'; pz.eq = eq; pz.ev = evCall; return pz; }
+    if (eq < 0.5 - margin && evCall < -pot * 0.08) { pz.answer = 'fold'; pz.eq = eq; pz.ev = evCall; return pz; }
+  }
+  return null;
+}
+function buildSpot(level) {
+  const deck = [];
+  for (let i = 0; i < 52; i++) deck.push(i);
+  C.shuffle(deck);
+  const hole = deck.slice(0, 2);
+  const community = deck.slice(2, 7);
+  const pot = 120 + Math.floor(C.rand() * 200);
+  const call = 60 + Math.floor(C.rand() * (60 + level * 40));
+  return { hole, community, pot, call };
+}
+async function startPuzzle(level) {
+  mode = 'puzzle'; puzzle = null;
+  refreshActions();
+  log('决策题生成中…');
+  const pz = await genPuzzle(level);
+  if (!pz) { C.toast('生成超时'); newGame(); return; }
+  puzzle = pz;
+  table = null;
+  /* 展示题面 */
+  tableEl.style.display = 'none';
+  holeRow.textContent = '';
+  for (const c of pz.hole) holeRow.appendChild(cardEl(c));
+  community.textContent = '';
+  for (const c of pz.community) community.appendChild(cardEl(c));
+  log(`河牌圈 · 底池 ${pz.pot} · 对手全下 ${pz.call} · 你的筹码充足 · Call 还是 Fold？`);
+  ctl.textContent = '';
+  ctl.appendChild(C.h('button', { class: 'btn danger', text: `弃牌`, onclick: () => answer('fold') }));
+  ctl.appendChild(C.h('button', { class: 'btn primary', text: `跟注 ${pz.call}`, onclick: () => answer('call') }));
+  refreshActions();
+  shell.status.innerHTML = `第 ${level} 关 · 河牌决策 · 底池 ${pz.pot} vs 全下 ${pz.call}`;
+}
+function answer(a) {
+  const pz = puzzle;
+  const right = a === pz.answer;
+  const eqPct = (pz.eq * 100).toFixed(1);
+  C.modal({
+    title: right ? '✅ 决策正确' : '❌ 决策失误',
+    html: `<p>你的牌型：<b>${handName(evaluate7(pz.hole.concat(pz.community)))}</b></p>
+    <p>蒙特卡洛 3000 次胜率：<b>${eqPct}%</b></p>
+    <p>跟注期望值 EV = ${eqPct}% × ${pz.pot + pz.call} − ${100 - eqPct}% × ${pz.call} ≈ <b>${pz.ev >= 0 ? '+' : ''}${pz.ev.toFixed(0)}</b> 记分牌</p>
+    <p>正确决策：<b>${pz.answer === 'call' ? '跟注（胜率与赔率占优）' : '弃牌（赔率不足）'}</b></p>`,
+    actions: [
+      { label: '下一题', primary: true, onClick: () => startPuzzle(pz.level + 1) },
+      { label: '返回牌桌', ghost: true, onClick: newGame }
+    ]
+  });
+  right ? C.sfx.win() : C.sfx.lose();
+  if (right) C.store.set('hm.pzLevel', pz.level + 1);
+}
+function showRules() {
+  C.modal({ title: '德州扑克 · 规则与玩法', html: `
+  <h3>规则</h3><p>4 人桌，盲注 5/10，起始 1000 记分牌。标准无限注德州扑克：翻牌前/翻牌/转牌/河牌四轮下注，可弃牌、过牌、跟注、加注、全下。牌型大小与德州扑克标准一致。</p>
+  <h3>AI</h3><p>每手实时<b>蒙特卡洛模拟</b>估算胜率（对随机对手范围），结合底池赔率与激进度决策，三档风格（休闲/凶悍/鲨鱼，采样数递增）。</p>
+  <h3>河牌决策题</h3><p>经典"Call or Fold"教练题：给定河牌局面与对手全下，用 3000 次蒙特卡洛计算精确胜率与 EV，答案唯一（胜率距 50% 至少 ${'6%+'}）。做完即时复盘教学。</p>` });
+}
+
+newGame();
+</script>
+</body>
+</html>

@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#0a2a25">
+<title>二十一点 · 基本策略 AI</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230f4038'/%3E%3Ctext x='32' y='45' font-size='34' text-anchor='middle' fill='%23f0c674'%3E🎲%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="assets/style.css">
+<style>
+.card { display: inline-flex; flex-direction: column; align-items: center; justify-content: center; width: 46px; height: 64px; border-radius: 7px; background: linear-gradient(160deg,#fff,#f0ece0); box-shadow: var(--sh-1); margin: 2px; font-weight: 800; font-size: 18px; user-select: none; }
+.card.red { color: #c0392b; }
+.card.black { color: #222; }
+.card.back { background: repeating-linear-gradient(45deg, #8c2f39, #8c2f39 4px, #6e222b 4px, #6e222b 8px); color: transparent; }
+.card.mini { width: 34px; height: 48px; font-size: 14px; margin: 1px; }
+.zone { min-height: 74px; display: flex; align-items: center; justify-content: center; gap: 2px; flex-wrap: wrap; margin: 2px 0; }
+.zlabel { font-size: 12px; color: var(--ink-3); margin-right: 6px; }
+.sum { font-size: 13px; color: var(--gold); font-weight: 700; margin-left: 8px; }
+.chips { font-size: 15px; color: var(--gold); font-weight: 800; }
+.ctl { display: flex; gap: 6px; justify-content: center; flex-wrap: wrap; margin: 6px 0; }
+</style>
+</head>
+<body>
+<script src="assets/common.js"></script>
+<script>
+'use strict';
+/* ================= 二十一点引擎 =================
+   6 副牌，S17，BJ 3:2，可加倍/分牌（一次）。Hi-Lo 计数 */
+const SUITS = ['♠', '♥', '♣', '♦'];
+const RANK_TXT = ['A', '2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K'];
+function cardText(c) { return RANK_TXT[c % 13]; }
+function isRed(c) { const s = (c / 13) | 0; return s === 1 || s === 3; }
+function cardVal(c) { const r = c % 13; return r === 0 ? 11 : Math.min(r + 1, 10); }
+function hiLo(c) { const v = cardVal(c); return v >= 10 ? -1 : v <= 6 ? 1 : 0; }
+
+function newShoe(decks) {
+  decks = decks || 6;
+  const shoe = [];
+  for (let d = 0; d < decks; d++) for (let i = 0; i < 52; i++) shoe.push(i);
+  C.shuffle(shoe);
+  return shoe;
+}
+function handSum(cards) {
+  let sum = 0, aces = 0;
+  for (const c of cards) { const v = cardVal(c); sum += v; if (v === 11) aces++; }
+  while (sum > 21 && aces > 0) { sum -= 10; aces--; }
+  return sum;
+}
+const isSoft = cards => { let sum = 0, aces = 0; for (const c of cards) { const v = cardVal(c); sum += v; if (v === 11) aces++; } return aces > 0 && sum + 10 <= 21 ? true : (aces > 0 && sum <= 21); };
+function isBJ(cards) { return cards.length === 2 && handSum(cards) === 21; }
+
+/* 基本策略（S17, DAS）：返回 'H'/'S'/'D'/'P' */
+function basicStrategy(hand, dealerUp, canDouble, canSplit) {
+  const sum = handSum(hand);
+  const soft = isSoft(hand);
+  const dv = cardVal(dealerUp) === 11 ? 11 : cardVal(dealerUp);
+  if (canSplit && hand.length === 2 && cardVal(hand[0]) === cardVal(hand[1])) {
+    const p = cardVal(hand[0]);
+    if (p === 11 || p === 8) return 'P';
+    if (p === 10) return 'S';
+    if (p === 9) return (dv >= 2 && dv <= 6 && dv !== 7) || (dv === 8 || dv === 9) ? 'P' : 'S';
+    if (p === 7) return dv <= 7 ? 'P' : 'H';
+    if (p === 6) return dv <= 6 ? 'P' : 'H';
+    if (p === 4) return (dv === 5 || dv === 6) ? 'P' : 'H';
+    if (p === 3 || p === 2) return dv <= 7 ? 'P' : 'H';
+    if (p === 5) return 'H';
+  }
+  if (soft) {
+    if (sum >= 19) return 'S';
+    if (sum === 18) {
+      if (dv >= 9) return 'H';
+      if (dv >= 3 && dv <= 6) return canDouble ? 'D' : 'S';
+      if (dv === 2) return canDouble ? 'D' : 'S';
+      return 'S';
+    }
+    if (sum === 17) return dv >= 3 && dv <= 6 && canDouble ? 'D' : 'H';
+    if (sum === 16 || sum === 15) return dv >= 4 && dv <= 6 && canDouble ? 'D' : 'H';
+    return dv >= 5 && dv <= 6 && canDouble ? 'D' : 'H';
+  }
+  if (sum >= 17) return 'S';
+  if (sum >= 13) return dv <= 6 ? 'S' : 'H';
+  if (sum === 12) return dv >= 4 && dv <= 6 ? 'S' : 'H';
+  if (sum === 11) return canDouble ? 'D' : 'H';
+  if (sum === 10) return dv <= 9 && canDouble ? 'D' : 'H';
+  if (sum === 9) return dv >= 3 && dv <= 6 && canDouble ? 'D' : 'H';
+  return 'H';
+}
+const ACT_TXT = { H: '要牌', S: '停牌', D: '加倍', P: '分牌' };
+
+/* 庄家按 S17 走牌（返回最终手牌） */
+function dealerPlay(shoe, idx, hand) {
+  while (true) {
+    const sum = handSum(hand);
+    if (sum >= 17) break;
+    hand.push(shoe[idx++]);
+  }
+  return { hand, idx };
+}
+
+/* ================= 牌桌 ================= */
+const BET_UNIT = 10;
+let shoe = newShoe(6), shoeIdx = 0, runningCount = 0;
+let chips = 500, bet = BET_UNIT;
+let playerHands = [], dealer = [], activeHand = 0, phase = 'bet', busy = false;
+let mode = 'free', puzzle = null, puzzleStats = null;
+
+const shell = C.shell({ title: '二十一点 · 6副牌', barActions: [
+  { label: '🔊', onClick: e => { const m = C.sfx.toggle(); e.target.textContent = m ? '🔇' : '🔊'; } },
+  { label: '策略', onclick: showChart },
+  { label: '规则', onClick: showRules }
+]});
+const dealerZone = C.h('div', { class: 'zone' });
+const playerZone = C.h('div', { class: 'zone' });
+const infoRow = C.h('div', { style: 'display:flex;justify-content:center;gap:16px;font-size:13px;margin:2px 0' });
+const ctl = C.h('div', { class: 'ctl' });
+shell.main.append(dealerZone, playerZone, infoRow, ctl);
+
+function cardEl(c, mini, back) {
+  if (back) return C.h('div', { class: `card back${mini ? ' mini' : ''}` });
+  const el = C.h('div', { class: `card ${isRed(c) ? 'red' : 'black'}${mini ? ' mini' : ''}` });
+  el.innerHTML = `<div>${cardText(c)}</div><div style="font-size:10px;font-weight:400">${SUITS[(c / 13) | 0]}</div>`;
+  return el;
+}
+function draw() {
+  dealerZone.textContent = '';
+  dealerZone.appendChild(C.h('span', { class: 'zlabel', text: '庄家' }));
+  const showHole = phase !== 'play' || mode === 'puzzle' ? true : false;
+  dealer.forEach((c, i) => {
+    dealerZone.appendChild(cardEl(c, false, i === 1 && phase === 'play'));
+  });
+  if (dealer.length && (phase !== 'play' || dealer.length > 2 || true)) {
+    if (phase !== 'play') dealerZone.appendChild(C.h('span', { class: 'sum', text: handSum(dealer) }));
+    else if (dealer.length && phase === 'play') dealerZone.appendChild(C.h('span', { class: 'sum', text: cardVal(dealer[0]) === 11 ? 'A' : cardVal(dealer[0]) }));
+  }
+  playerZone.textContent = '';
+  playerZone.appendChild(C.h('span', { class: 'zlabel', text: '你' }));
+  playerHands.forEach((h, i) => {
+    const box = C.h('span', { style: 'display:inline-flex;align-items:center' + (playerHands.length > 1 && i === activeHand ? ';outline:2px solid var(--gold);border-radius:8px;padding:2px' : '') });
+    for (const c of h.cards) box.appendChild(cardEl(c, playerHands.length > 1));
+    box.appendChild(C.h('span', { class: 'sum', text: handSum(h.cards) + (h.done && h.cards.length === 2 && handSum(h.cards) === 21 ? ' BJ!' : '') }));
+    playerZone.appendChild(box);
+  });
+  infoRow.textContent = '';
+  infoRow.appendChild(C.h('span', { class: 'chips', text: `筹码 ${chips}` }));
+  infoRow.appendChild(C.h('span', { text: `底池注 ${bet}` }));
+  infoRow.appendChild(C.h('span', { text: `Hi-Lo 计数 ${runningCount > 0 ? '+' : ''}${runningCount}`, style: 'color:var(--blue)' }));
+  infoRow.appendChild(C.h('span', { text: `牌靴 ${shoe.length - shoeIdx}`, style: 'color:var(--ink-3)' }));
+  renderCtl();
+}
+function renderCtl() {
+  ctl.textContent = '';
+  if (phase === 'bet') {
+    ctl.appendChild(C.h('button', { class: 'btn primary', text: `下注 ${bet} 开局`, onclick: startHand }));
+    ctl.appendChild(C.h('button', { class: 'btn sm', text: '加注+10', onclick: () => { if (bet < chips) { bet += BET_UNIT; draw(); } } }));
+    ctl.appendChild(C.h('button', { class: 'btn sm', text: '减注-10', onclick: () => { if (bet > BET_UNIT) { bet -= BET_UNIT; draw(); } } }));
+    ctl.appendChild(C.h('button', { class: 'btn sm', text: '洗牌', onclick: () => { reshuffle(); draw(); } }));
+  } else if (phase === 'play' && !busy) {
+    const h = playerHands[activeHand];
+    ctl.appendChild(C.h('button', { class: 'btn primary', text: '要牌', onclick: () => act('H') }));
+    ctl.appendChild(C.h('button', { class: 'btn', text: '停牌', onclick: () => act('S') }));
+    if (h.cards.length === 2 && chips >= h.bet) {
+      ctl.appendChild(C.h('button', { class: 'btn', text: '加倍', onclick: () => act('D') }));
+      if (cardVal(h.cards[0]) === cardVal(h.cards[1]) && playerHands.length === 1) {
+        ctl.appendChild(C.h('button', { class: 'btn', text: '分牌', onclick: () => act('P') }));
+      }
+    }
+    ctl.appendChild(C.h('button', { class: 'btn ghost sm', text: '💡策略提示', onclick: hint }));
+  }
+}
+function setStatus(html) { shell.status.innerHTML = html; }
+function reshuffle() {
+  shoe = newShoe(6); shoeIdx = 0; runningCount = 0;
+  C.sfx.card();
+}
+function drawCard() {
+  if (shoeIdx >= shoe.length - 20) reshuffle();
+  const c = shoe[shoeIdx++];
+  runningCount += hiLo(c);
+  return c;
+}
+function startHand() {
+  if (chips < bet) { C.toast('筹码不足'); return; }
+  chips -= bet;
+  playerHands = [{ cards: [drawCard(), drawCard()], bet, done: false }];
+  dealer = [drawCard(), drawCard()];
+  activeHand = 0;
+  phase = 'play';
+  C.sfx.card();
+  draw();
+  /* 天成 BJ 直接结算 */
+  if (isBJ(playerHands[0].cards) || isBJ(dealer)) return settle();
+  setStatus('要牌 / 停牌 / 加倍 / 分牌');
+}
+function act(a) {
+  if (phase !== 'play' || busy) return;
+  const h = playerHands[activeHand];
+  if (a === 'H') {
+    h.cards.push(drawCard());
+    C.sfx.card();
+    if (handSum(h.cards) > 21) { h.done = true; h.bust = true; nextHand(); }
+    else draw();
+  } else if (a === 'S') {
+    h.done = true;
+    nextHand();
+  } else if (a === 'D') {
+    chips -= h.bet; h.bet *= 2;
+    h.cards.push(drawCard());
+    h.done = true;
+    C.sfx.card();
+    if (handSum(h.cards) > 21) h.bust = true;
+    nextHand();
+  } else if (a === 'P') {
+    chips -= h.bet;
+    const c2 = h.cards.pop();
+    playerHands.push({ cards: [c2], bet: h.bet, done: false });
+    h.cards.push(drawCard());
+    playerHands[playerHands.length - 1].cards.push(drawCard());
+    C.sfx.card();
+    draw();
+    if (isBJ(h.cards)) { h.done = true; nextHand(); }
+  }
+}
+function nextHand() {
+  const h = playerHands[activeHand];
+  if (h.done) {
+    activeHand++;
+    if (activeHand >= playerHands.length) return settle();
+    if (isBJ(playerHands[activeHand].cards)) { playerHands[activeHand].done = true; return nextHand(); }
+  }
+  draw();
+}
+function settle() {
+  phase = 'settle';
+  /* 庄家补牌（若有无爆的手） */
+  const anyAlive = playerHands.some(h => !h.bust && !isBJ(h.cards));
+  if (anyAlive) {
+    const r = dealerPlay(shoe, shoeIdx, dealer.slice());
+    dealer = r.hand;
+    shoeIdx = r.idx;
+    for (let i = 0; i < dealer.length; i++) runningCount += 0;   // 计数已在 drawCard 之外，此处粗略不计
+  }
+  const dSum = handSum(dealer);
+  const dBJ = isBJ(dealer);
+  let delta = 0, msg = [];
+  for (const h of playerHands) {
+    const pSum = handSum(h.cards);
+    if (h.bust) { msg.push('爆牌'); continue; }
+    if (isBJ(h.cards) && h.cards.length === 2) {
+      if (dBJ) { chips += h.bet; msg.push('BJ 平'); }
+      else { chips += h.bet + Math.floor(h.bet * 1.5); delta += Math.floor(h.bet * 1.5); msg.push('BJ 赔 3:2'); }
+      continue;
+    }
+    if (dBJ) { msg.push('庄 BJ 输'); continue; }
+    if (dSum > 21 || pSum > dSum) { chips += h.bet * 2; delta += h.bet; msg.push('胜'); }
+    else if (pSum === dSum) { chips += h.bet; msg.push('平'); }
+    else msg.push('负');
+  }
+  draw();
+  setStatus(msg.join(' · ') + (delta > 0 ? `（+${delta}）` : ''));
+  if (delta > 0) C.sfx.win(); else if (delta < 0 || msg.every(m => m === '负' || m === '爆牌')) C.sfx.lose();
+  phase = 'bet';
+  if (chips < BET_UNIT) {
+    C.result({ win: false, title: '💀 筹码耗尽', again: () => { chips = 500; bet = BET_UNIT; reshuffle(); draw(); } });
+  }
+  renderCtl();
+}
+function hint() {
+  const h = playerHands[activeHand];
+  const a = basicStrategy(h.cards, dealer[0], h.cards.length === 2 && chips >= h.bet, cardVal(h.cards[0]) === cardVal(h.cards[1]) && playerHands.length === 1);
+  C.toast('基本策略建议：' + ACT_TXT[a]);
+}
+function showChart() {
+  C.modal({ title: '基本策略速查（S17）', html: `
+  <h3>硬牌</h3><p>12–16 点：庄家 4-6 停牌，否则要牌（"book"）；11 点加倍；10 点对 2-9 加倍；9 点对 3-6 加倍；8 以下要牌；17+ 停牌。</p>
+  <h3>软牌</h3><p>A+8 以上停牌；A+7 对 3-6 加倍否则停；A+2~A+6 对 4-6 加倍否则要牌。</p>
+  <h3>分牌</h3><p>AA、8-8 必分；10-10 不分；9-9 对 2-6/8-9 分；7-7 对 2-7 分；6-6 对 2-6 分；3-3/2-2 对 2-7 分；5-5 不分（按 10 打）。</p>
+  <h3>计数</h3><p>Hi-Lo：2-6 计 +1，7-9 计 0，10/A 计 -1。真数 = 累计 ÷ 剩余副数；真数 ≥ +2 时加大注码。</p>` });
+}
+function showRules() {
+  C.modal({ title: '二十一点 · 规则', html: `<p>6 副牌，庄家软 17 停牌（S17），Blackjack 赔 3:2，可加倍、分牌（一次）。目标：手牌点数不超过 21 且大于庄家。</p><p>挑战模式：连续 N 个决策，须与基本策略（或期望值最优）完全一致才算过关。</p>` });
+}
+
+/* ================= 策略闯关 =================
+   连续 N 手：每手发牌后须按基本策略决策（决策点逐步验证） */
+function startChallenge(level) {
+  mode = 'puzzle';
+  puzzle = { level, total: 4 + level, done: 0, right: 0, wrong: 0 };
+  reshuffle();
+  chips = 99999;   // 挑战模式不计筹码
+  bet = BET_UNIT;
+  nextChallengeHand();
+}
+function nextChallengeHand() {
+  if (puzzle.done >= puzzle.total) return challengeEnd();
+  puzzle.done++;
+  playerHands = [{ cards: [drawCard(), drawCard()], bet, done: false }];
+  dealer = [drawCard(), drawCard()];
+  activeHand = 0;
+  phase = 'play';
+  draw();
+  setStatus(`决策 ${puzzle.done}/${puzzle.total} · 请给出最优动作`);
+}
+/* 挑战模式动作：只允许一手一个决策（简化：对每手第一动作判定） */
+function challengeAct(a) {
+  const h = playerHands[0];
+  const correct = basicStrategy(h.cards, dealer[0], true, cardVal(h.cards[0]) === cardVal(h.cards[1]));
+  const ok = a === correct;
+  if (ok) puzzle.right++; else puzzle.wrong++;
+  const isBJhand = isBJ(h.cards);
+  C.modal({
+    title: ok ? '✅ 正确' : '❌ 最优应为 ' + ACT_TXT[correct],
+    html: `<p>你的 ${handSum(h.cards)}${isSoft(h.cards) ? '（软）' : ''} 点 vs 庄家 ${cardText(dealer[0])}</p>${ok ? '' : '<p style="color:var(--red-2)">记住这张表——长期期望就是靠每个小边际累积的。</p>'}`,
+    actions: [{ label: '继续', primary: true, onClick: () => nextChallengeHand() }]
+  });
+  ok ? C.sfx.good() : C.sfx.bad();
+}
+function challengeEnd() {
+  const pass = puzzle.wrong === 0;
+  if (pass) C.store.set('bj.pzLevel', puzzle.level + 1);
+  C.result({
+    win: pass,
+    title: pass ? '🎉 全部决策正确！' : `💀 答对 ${puzzle.right}/${puzzle.total}`,
+    detail: pass ? `<p>第 ${puzzle.level} 关通过，进入第 ${puzzle.level + 1} 关（更长）。</p>` : '<p>再试一次，直到与基本策略完全一致。</p>',
+    again: () => startChallenge(pass ? puzzle.level + 1 : puzzle.level),
+    againLabel: pass ? '下一关' : '重试'
+  });
+}
+/* hook 动作：挑战模式走 challengeAct */
+const _act = act;
+act = function (a) {
+  if (mode === 'puzzle') return challengeAct(a);
+  return _act(a);
+};
+const _draw = draw;
+draw = function () { _draw(); if (mode === 'puzzle' && phase === 'play') { ctl.textContent = ''; ctl.appendChild(C.h('span', { style: 'font-size:12px;color:var(--ink-3);margin-right:6px', text: '最优决策？' })); for (const a of ['H', 'S', 'D', 'P']) { const h = playerHands[0]; if (a === 'D' && !(h.cards.length === 2)) continue; if (a === 'P' && !(cardVal(h.cards[0]) === cardVal(h.cards[1]))) continue; ctl.appendChild(C.h('button', { class: 'btn sm' + (a === 'H' ? ' primary' : ''), text: ACT_TXT[a], onclick: () => act(a) })); } } };
+
+function refreshActions() {
+  shell.actions.textContent = '';
+  if (mode === 'free') {
+    shell.actions.appendChild(C.h('button', { class: 'btn primary', text: '策略闯关', onclick: () => startChallenge(C.store.get('bj.pzLevel', 1)) }));
+  } else {
+    shell.actions.appendChild(C.h('button', { class: 'btn', text: '换一关', onclick: () => startChallenge(puzzle.level) }));
+    shell.actions.appendChild(C.h('button', { class: 'btn ghost', text: '返回自由牌桌', onclick: () => { mode = 'free'; chips = 500; bet = BET_UNIT; playerHands = []; dealer = []; phase = 'bet'; reshuffle(); draw(); refreshActions(); } }));
+  }
+}
+refreshActions();
+draw();
+setStatus('下注开局 · 或点「策略闯关」');
+</script>
+</body>
+</html>

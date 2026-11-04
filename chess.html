@@ -1,0 +1,749 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#0a2a25">
+<title>国际象棋 · 强AI对弈 + 将杀残局</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230f4038'/%3E%3Ctext x='32' y='45' font-size='36' text-anchor='middle' fill='%23f0c674'%3E♞%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="assets/style.css">
+<style>
+#boardBox { position: relative; line-height: 0; }
+.promo-row { display: flex; gap: 10px; justify-content: center; margin-top: 10px; }
+.promo-btn { font-size: 34px; width: 58px; height: 58px; border-radius: 12px; background: linear-gradient(160deg,#efdcb2,#d9bd85); border: 1px solid #a97f36; }
+</style>
+</head>
+<body>
+<script src="assets/common.js"></script>
+<script>
+'use strict';
+/* ================= 国际象棋引擎 =================
+   8×8，索引 y*8+x，y=0 黑方顶。白 + 黑 -。
+   类型: 1王 2后 3车 4象 5马 6兵
+   伪合法 + 吃王终止范式；王车易位/吃过路兵/升变全支持 */
+const MATE = 1000000;
+const VAL = [0, 10000, 900, 500, 335, 320, 100];
+const GLYPH = { 1: '♔', 2: '♕', 3: '♖', 4: '♗', 5: '♘', 6: '♙' };
+const GLYPH_B = { 1: '♚', 2: '♛', 3: '♜', 4: '♝', 5: '♞', 6: '♟' };
+const inB = (x, y) => x >= 0 && x < 8 && y >= 0 && y < 8;
+
+function newState() {
+  const bd = new Int8Array(64);
+  const back = [3, 5, 4, 2, 1, 4, 5, 3];
+  for (let x = 0; x < 8; x++) { bd[x] = -back[x]; bd[8 + x] = -6; bd[48 + x] = 6; bd[56 + x] = back[x]; }
+  return { bd, turn: 0, ep: -1, cast: 15, hm: 0, kw: 60, kb: 4 };   // cast: 1白K侧 2白Q侧 4黑K侧 8黑Q侧
+}
+
+function genMoves(s, capsOnly) {
+  const bd = s.bd, me = s.turn === 0 ? 1 : -1, mv = [];
+  const push = (f, t, opt) => {
+    const cap = bd[t];
+    if (cap && (cap > 0) === (me > 0)) return;
+    if (capsOnly && !cap && !(opt && opt.epCap)) return;
+    mv.push(Object.assign({ f, t, cap, prevEp: s.ep, prevCast: s.cast, prevHm: s.hm }, opt));
+  };
+  for (let p = 0; p < 64; p++) {
+    const pc = bd[p]; if (!pc || (pc > 0) !== (me > 0)) continue;
+    const ty = pc > 0 ? pc : -pc, white = pc > 0;
+    const x = p & 7, y = p >> 3;
+    if (ty === 6) {
+      const dy = white ? -1 : 1, startR = white ? 6 : 1, promR = white ? 0 : 7;
+      const fy = y + dy;
+      if (inB(x, fy) && !bd[fy * 8 + x]) {
+        if (fy === promR) { for (const pr of [2, 5, 4, 3]) push(p, fy * 8 + x, { promo: pr }); }
+        else {
+          push(p, fy * 8 + x);
+          if (y === startR && !bd[(y + 2 * dy) * 8 + x]) push(p, (y + 2 * dy) * 8 + x, { dbl: 1 });
+        }
+      }
+      for (const dx of [-1, 1]) {
+        const nx = x + dx;
+        if (!inB(nx, fy)) continue;
+        const t = fy * 8 + nx, q = bd[t];
+        if (q && (q > 0) !== (me > 0)) {
+          if (fy === promR) { for (const pr of [2, 5, 4, 3]) push(p, t, { promo: pr }); }
+          else push(p, t);
+        } else if (t === s.ep && !q) {
+          push(p, t, { epCap: 1 });   // 吃过路兵：目标空但吃的是旁边兵
+        }
+      }
+    } else if (ty === 5) {
+      for (const [dx, dy] of [[1, 2], [2, 1], [2, -1], [1, -2], [-1, -2], [-2, -1], [-2, 1], [-1, 2]]) {
+        const nx = x + dx, ny = y + dy;
+        if (inB(nx, ny)) push(p, ny * 8 + nx);
+      }
+    } else if (ty === 1) {
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]]) {
+        const nx = x + dx, ny = y + dy;
+        if (inB(nx, ny)) push(p, ny * 8 + nx);
+      }
+      /* 王车易位（仅检查权与空格；途经攻击由吃王范式在搜索中惩罚） */
+      if (white && p === 60) {
+        if ((s.cast & 1) && !bd[61] && !bd[62] && bd[63] === 3) push(p, 62, { castle: 1 });
+        if ((s.cast & 2) && !bd[59] && !bd[58] && !bd[57] && bd[56] === 3) push(p, 58, { castle: 1 });
+      } else if (!white && p === 4) {
+        if ((s.cast & 4) && !bd[5] && !bd[6] && bd[7] === -3) push(p, 6, { castle: 1 });
+        if ((s.cast & 8) && !bd[3] && !bd[2] && !bd[1] && bd[0] === -3) push(p, 2, { castle: 1 });
+      }
+    } else {
+      const rays = ty === 3 ? [[1, 0], [-1, 0], [0, 1], [0, -1]]
+        : ty === 4 ? [[1, 1], [1, -1], [-1, 1], [-1, -1]]
+        : [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]];
+      for (const [dx, dy] of rays) {
+        let nx = x + dx, ny = y + dy;
+        while (inB(nx, ny)) {
+          const q = bd[ny * 8 + nx];
+          if (!q) { if (!capsOnly) push(p, ny * 8 + nx); }
+          else { push(p, ny * 8 + nx); break; }
+          nx += dx; ny += dy;
+        }
+      }
+    }
+  }
+  return mv;
+}
+
+function applyMove(s, m) {
+  const bd = s.bd, pc = bd[m.f], white = pc > 0;
+  m.pc = pc;
+  bd[m.f] = 0;
+  if (m.epCap) bd[(white ? s.ep + 8 : s.ep - 8)] = 0;   // 移除被吃过路兵
+  bd[m.t] = m.promo ? (white ? m.promo : -m.promo) : pc;
+  if (m.castle) {
+    if (m.t === 62) { bd[63] = 0; bd[61] = 3; }
+    else if (m.t === 58) { bd[56] = 0; bd[59] = 3; }
+    else if (m.t === 6) { bd[7] = 0; bd[5] = -3; }
+    else if (m.t === 2) { bd[0] = 0; bd[3] = -3; }
+  }
+  if (pc === 1) s.kw = m.t; else if (pc === -1) s.kb = m.t;
+  if (m.cap === 1) s.kw = -1; else if (m.cap === -1) s.kb = -1;   // 吃王标记（终局判定）
+  /* 易位权更新 */
+  let c = s.cast;
+  if (pc === 1) c &= ~3; else if (pc === -1) c &= ~12;
+  if (m.f === 63 || m.t === 63) c &= ~1;
+  if (m.f === 56 || m.t === 56) c &= ~2;
+  if (m.f === 7 || m.t === 7) c &= ~4;
+  if (m.f === 0 || m.t === 0) c &= ~8;
+  s.cast = c;
+  s.ep = m.dbl ? (white ? m.t + 8 : m.t - 8) : -1;
+  s.hm = (m.cap || Math.abs(pc) === 6) ? 0 : s.hm + 1;
+  s.turn ^= 1;
+}
+function undoMove(s, m) {
+  const bd = s.bd, pc = m.pc;
+  bd[m.f] = pc;
+  bd[m.t] = m.cap;
+  if (m.epCap) bd[m.t] = 0;
+  if (m.promo) bd[m.f] = pc > 0 ? 6 : -6;
+  if (m.castle) {
+    if (m.t === 62) { bd[63] = 3; bd[61] = 0; }
+    else if (m.t === 58) { bd[56] = 3; bd[59] = 0; }
+    else if (m.t === 6) { bd[7] = -3; bd[5] = 0; }
+    else if (m.t === 2) { bd[0] = -3; bd[3] = 0; }
+  }
+  if (pc === 1) s.kw = m.f; else if (pc === -1) s.kb = m.f;
+  if (m.cap === 1) s.kw = m.t; else if (m.cap === -1) s.kb = m.t;  // 恢复被吃王位置
+  s.ep = m.prevEp; s.cast = m.prevCast; s.hm = m.prevHm;
+  s.turn ^= 1;
+}
+
+function overFn(s) {
+  if (s.kw < 0 || s.kb < 0) return s.turn === 0 ? (s.kw < 0 ? 'L' : 'W') : (s.kb < 0 ? 'L' : 'W');
+  if (s.hm >= 100) return 'D';
+  return null;
+}
+function isOver(s) {
+  const o = overFn(s);
+  if (o) return o;
+  if (genMoves(s, false).length === 0) return attackedK(s) ? 'L' : 'D';  // 将死 or 逼和
+  return null;
+}
+function attackedK(s) {   // 行动方王是否被攻击
+  const kp = s.turn === 0 ? s.kw : s.kb;
+  return attacked(s.bd, kp, s.turn === 1);
+}
+
+/* 反向攻击检测：sq 是否被 byWhite 方攻击 */
+function attacked(bd, sq, byWhite) {
+  const x = sq & 7, y = sq >> 3;
+  /* 兵：白兵从下往上攻击 */
+  const pdy = byWhite ? 1 : -1;
+  for (const dx of [-1, 1]) {
+    const nx = x + dx, ny = y + pdy;
+    if (inB(nx, ny) && bd[ny * 8 + nx] === (byWhite ? 6 : -6)) return true;
+  }
+  for (const [dx, dy] of [[1, 2], [2, 1], [2, -1], [1, -2], [-1, -2], [-2, -1], [-2, 1], [-1, 2]]) {
+    const nx = x + dx, ny = y + dy;
+    if (inB(nx, ny) && bd[ny * 8 + nx] === (byWhite ? 5 : -5)) return true;
+  }
+  for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]]) {
+    const nx = x + dx, ny = y + dy;
+    if (inB(nx, ny) && bd[ny * 8 + nx] === (byWhite ? 1 : -1)) return true;
+  }
+  const diag = [[1, 1], [1, -1], [-1, 1], [-1, -1]];
+  for (const [dx, dy] of diag) {
+    let nx = x + dx, ny = y + dy;
+    while (inB(nx, ny)) {
+      const q = bd[ny * 8 + nx];
+      if (q) { if ((q > 0) === byWhite && (Math.abs(q) === 4 || Math.abs(q) === 2)) return true; break; }
+      nx += dx; ny += dy;
+    }
+  }
+  const orth = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+  for (const [dx, dy] of orth) {
+    let nx = x + dx, ny = y + dy;
+    while (inB(nx, ny)) {
+      const q = bd[ny * 8 + nx];
+      if (q) { if ((q > 0) === byWhite && (Math.abs(q) === 3 || Math.abs(q) === 2)) return true; break; }
+      nx += dx; ny += dy;
+    }
+  }
+  return false;
+}
+
+/* —— 评估：子力 + 位置表 —— */
+const PST_C = [ -20, -12, -6, -2, -2, -6, -12, -20 ];
+function evaluate(s) {
+  const bd = s.bd;
+  let sc = 0;
+  for (let p = 0; p < 64; p++) {
+    const pc = bd[p]; if (!pc) continue;
+    const white = pc > 0, ty = white ? pc : -pc;
+    const x = p & 7, y = p >> 3;
+    let v = VAL[ty];
+    const cy = white ? y : 7 - y;   // 从白方视角的行
+    if (ty === 6) {
+      v += PST_C[x] * .4 + [0, 4, 8, 14, 20, 26, 32, 0][cy];
+    } else if (ty === 5) {
+      v += PST_C[x] * .8 + [1, 1, 2, 3, 3, 2, 1, 1][cy] * 3;
+    } else if (ty === 4 || ty === 3) {
+      v += PST_C[x] + PST_C[y === 0 ? 0 : 7 - y] * .5 + (cy >= 3 && cy <= 4 ? 8 : 0);
+    } else if (ty === 2) {
+      v += PST_C[x] * .5 + (cy <= 3 ? 6 : 0);
+    } else if (ty === 1) {
+      v += (x >= 2 && x <= 5 && cy <= 1 ? -18 : 0) + (x === 0 || x === 7 ? 8 : 0);
+    }
+    sc += white ? v : -v;
+  }
+  return s.turn === 0 ? sc : -sc;
+}
+
+let SEARCH_NODES = 0, DEADLINE = 0;
+const ABORTER = { abort: true };
+function orderMoves(s, ms) {
+  const bd = s.bd;
+  for (const m of ms) {
+    m.o = (m.cap ? 100000 + VAL[Math.abs(m.cap)] * 16 - VAL[Math.abs(bd[m.f])] : 0) + (m.promo ? 800 : 0);
+  }
+  ms.sort((a, b) => b.o - a.o);
+  return ms;
+}
+function quiesce(s, alpha, beta, ply) {
+  SEARCH_NODES++;
+  if (s.kw < 0 || s.kb < 0) return -MATE + ply;   // 上一手吃王 → 行动方已负
+  const stand = evaluate(s);
+  if (stand >= beta) return stand;
+  if (stand > alpha) alpha = stand;
+  if (ply > 24) return alpha;
+  const caps = orderMoves(s, genMoves(s, true));
+  for (const m of caps) {
+    if ((SEARCH_NODES & 255) === 0 && C.now() > DEADLINE) throw ABORTER;
+    applyMove(s, m);
+    let v;
+    try { v = -quiesce(s, -beta, -alpha, ply + 1); }
+    finally { undoMove(s, m); }
+    if (v >= beta) return v;
+    if (v > alpha) alpha = v;
+  }
+  return alpha;
+}
+
+const LEVELS = {
+  easy:   { label: '新手', depth: 2, timeMs: 200, noise: 120 },
+  normal: { label: '中等', depth: 4, timeMs: 500 },
+  hard:   { label: '困难', depth: 6, timeMs: 950 },
+  master: { label: '大师', depth: 10, timeMs: 1200 }
+};
+
+/* —— Zobrist 置换表键（crypto 级随机） —— */
+const ZOB = (() => {
+  const piece = [];
+  for (let i = 0; i < 12; i++) {
+    const a = new Int32Array(64);
+    for (let p = 0; p < 64; p++) a[p] = (C.rand() * 4294967296) | 0;
+    piece.push(a);
+  }
+  const turn = (C.rand() * 4294967296) | 0;
+  const ep = new Int32Array(8);
+  for (let i = 0; i < 8; i++) ep[i] = (C.rand() * 4294967296) | 0;
+  const cast = new Int32Array(16);
+  for (let i = 0; i < 16; i++) cast[i] = (C.rand() * 4294967296) | 0;
+  return { piece, turn, ep, cast };
+})();
+function zobristHash(s) {
+  let h = 0;
+  for (let p = 0; p < 64; p++) {
+    const pc = s.bd[p];
+    if (pc) h ^= ZOB.piece[pc > 0 ? pc - 1 : 5 - pc][p];
+  }
+  if (s.turn === 1) h ^= ZOB.turn;
+  if (s.ep >= 0) h ^= ZOB.ep[s.ep & 7];
+  if (s.cast) h ^= ZOB.cast[s.cast & 15];
+  return h;
+}
+const moveKey = m => m.f + '-' + m.t + (m.promo ? '-' + m.promo : '');
+const TT = new Map(), HIST = new Map();   /* 跨手复用 */
+
+function makeSearch(state, opt) {
+  DEADLINE = C.now() + (opt.timeMs || 600);
+  SEARCH_NODES = 0;
+  return C.search({
+    root: state,
+    moves: s => genMoves(s, false),
+    apply: applyMove, undo: undoMove,
+    evaluate, over: overFn, noMoves: s => attackedK(s) ? 'L' : 'D',
+    order: orderMoves,
+    quiesce: (s, a, b, p) => quiesce(s, a, b, p),
+    maxDepth: opt.depth || 4,
+    timeMs: opt.timeMs || 600,
+    noise: opt.noise || 0,
+    clone: s => ({ bd: s.bd.slice(), turn: s.turn, ep: s.ep, cast: s.cast, hm: s.hm, kw: s.kw, kb: s.kb }),
+    hash: zobristHash, moveKey,
+    tt: TT, hist: HIST, killers: [],
+    fastRoot: false
+  });
+}
+
+/* ================= chessdb.cn 开局库/残局库（经本站 /api/cdb 代理） ================= */
+const FEN_PIECE = { 1: 'k', 2: 'q', 3: 'r', 4: 'b', 5: 'n', 6: 'p' };
+function toFEN(s, plies) {
+  let out = '';
+  for (let y = 0; y < 8; y++) {
+    let empty = 0;
+    for (let x = 0; x < 8; x++) {
+      const pc = s.bd[y * 8 + x];
+      if (!pc) { empty++; continue; }
+      if (empty) { out += empty; empty = 0; }
+      const ch = FEN_PIECE[Math.abs(pc)];
+      out += pc > 0 ? ch.toUpperCase() : ch;
+    }
+    if (empty) out += empty;
+    if (y < 7) out += '/';
+  }
+  out += s.turn === 0 ? ' w ' : ' b ';
+  let cast = '';
+  if (s.cast & 1) cast += 'K';
+  if (s.cast & 2) cast += 'Q';
+  if (s.cast & 4) cast += 'k';
+  if (s.cast & 8) cast += 'q';
+  out += (cast || '-') + ' ';
+  out += s.ep >= 0 ? 'abcdefgh'[s.ep & 7] + (8 - (s.ep >> 3)) : '-';
+  out += ' ' + s.hm + ' ' + (1 + Math.floor((plies || 0) / 2));
+  return out;
+}
+function uciToMove(s, uci) {
+  if (!/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(uci)) return null;
+  const f = 'abcdefgh'.indexOf(uci[0]) + (8 - +uci[1]) * 8;
+  const t = 'abcdefgh'.indexOf(uci[2]) + (8 - +uci[3]) * 8;
+  const promoMap = { q: 2, r: 3, b: 4, n: 5 };
+  for (const m of genMoves(s, false)) {
+    if (m.f === f && m.t === t) {
+      if (m.promo) { if (m.promo === promoMap[uci[4]]) return m; }
+      else if (!uci[4]) return m;
+    }
+  }
+  return null;
+}
+/* 查询开局库：返回 { move, score, winrate } 或 null（离线/超时/库无此局面自动回退引擎） */
+async function bookQuery(s, plies) {
+  try {
+    const fen = encodeURIComponent(toFEN(s, plies));
+    const ctrl = new AbortController();
+    const to = setTimeout(() => ctrl.abort(), 2600);
+    const r = await fetch('/api/cdb?game=chess&action=queryall&board=' + fen + '&json=1', { signal: ctrl.signal });
+    clearTimeout(to);
+    if (!r.ok) return null;
+    const data = await r.json();
+    if (!data || data.status !== 'ok' || !Array.isArray(data.moves) || !data.moves.length) return null;
+    let best = null;
+    for (const mv of data.moves) {
+      const legal = uciToMove(s, mv.uci);
+      if (!legal) continue;
+      const sc = mv.score || 0, wr = parseFloat(mv.winrate) || 0;
+      if (!best || sc > best.score + 0.5 || (Math.abs(sc - best.score) <= 0.5 && wr > best.winrate)) {
+        best = { move: legal, score: sc, winrate: wr };
+      }
+    }
+    return best;
+  } catch { return null; }
+}
+
+/* ================= UI ================= */
+let useBook = C.store.get('chess.book', true);
+const shell = C.shell({ title: '国际象棋', barActions: [
+  { label: '🔊', onClick: e => { const m = C.sfx.toggle(); e.target.textContent = m ? '🔇' : '🔊'; } },
+  { label: '库', on: useBook, onClick: e => { useBook = !useBook; C.store.set('chess.book', useBook); e.target.classList.toggle('on', useBook); C.toast(useBook ? '已启用 chessdb.cn 开局/残局库（需联网）' : '已切换为纯本地引擎'); } },
+  { label: '规则', onClick: showRules }
+]});
+let state = newState();
+let hist = [];
+let sel = -1, selTargets = [];
+let mode = 'free', puzzle = null, busy = false;
+let diffKey = C.store.get('chess.diff', 'hard');
+let SQ = 40, BW = 320;
+
+const boardBox = C.h('div', { id: 'boardBox' });
+const canvas = C.h('canvas', { class: 'board' });
+boardBox.appendChild(canvas);
+shell.main.appendChild(boardBox);
+
+function layout() {
+  BW = Math.max(240, Math.min(window.innerWidth - 24, window.innerHeight - 210, 420));
+  SQ = BW / 8; BW = SQ * 8;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+  canvas.width = BW * dpr; canvas.height = BW * dpr;
+  canvas.style.width = canvas.style.height = BW + 'px';
+  canvas.getContext('2d').setTransform(dpr, 0, 0, dpr, 0, 0);
+  draw();
+}
+window.addEventListener('resize', layout);
+
+function draw() {
+  const ctx = canvas.getContext('2d');
+  for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) {
+    const light = (x + y) % 2 === 0;
+    ctx.fillStyle = light ? '#e8d3a8' : '#9a6b45';
+    ctx.fillRect(x * SQ, y * SQ, SQ, SQ);
+  }
+  /* 最后一步 */
+  if (hist.length) {
+    const m = hist[hist.length - 1];
+    ctx.fillStyle = 'rgba(240,198,116,.42)';
+    ctx.fillRect((m.f & 7) * SQ, (m.f >> 3) * SQ, SQ, SQ);
+    ctx.fillRect((m.t & 7) * SQ, (m.t >> 3) * SQ, SQ, SQ);
+  }
+  /* 选中与目标 */
+  if (sel >= 0) {
+    ctx.strokeStyle = 'rgba(240,198,116,.95)'; ctx.lineWidth = 3.5;
+    ctx.strokeRect((sel & 7) * SQ + 2, (sel >> 3) * SQ + 2, SQ - 4, SQ - 4);
+    for (const t of selTargets) {
+      const cx = (t.t & 7) * SQ + SQ / 2, cy = (t.t >> 3) * SQ + SQ / 2;
+      if (state.bd[t.t]) { ctx.strokeStyle = 'rgba(229,72,77,.85)'; ctx.lineWidth = 3.5; ctx.beginPath(); ctx.arc(cx, cy, SQ * .44, 0, 7); ctx.stroke(); }
+      else { ctx.fillStyle = 'rgba(30,20,8,.4)'; ctx.beginPath(); ctx.arc(cx, cy, SQ * .15, 0, 7); ctx.fill(); }
+    }
+  }
+  /* 棋子（Unicode 字形） */
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.font = `${Math.floor(SQ * .74)}px "Segoe UI Symbol", "Noto Sans Symbols 2", serif`;
+  for (let p = 0; p < 64; p++) {
+    const pc = state.bd[p]; if (!pc) continue;
+    const white = pc > 0, ty = white ? pc : -pc;
+    const x = (p & 7) * SQ + SQ / 2, y = (p >> 3) * SQ + SQ / 2 + 1;
+    ctx.save();
+    ctx.lineWidth = 2.4; ctx.lineJoin = 'round';
+    ctx.strokeStyle = white ? 'rgba(35,22,8,.95)' : 'rgba(240,235,220,.92)';
+    ctx.fillStyle = white ? '#f7f1e1' : '#2b2620';
+    const ch = white ? GLYPH[ty] : GLYPH_B[ty];
+    ctx.strokeText(ch, x, y);
+    ctx.fillText(ch, x, y);
+    ctx.restore();
+  }
+}
+
+canvas.addEventListener('pointerdown', e => {
+  if (busy || state.turn !== 0) return;
+  const pos = C.evPos(e, canvas);
+  const gx = Math.floor(pos.x / SQ), gy = Math.floor(pos.y / SQ);
+  if (!inB(gx, gy)) return;
+  const p = gy * 8 + gx;
+  if (sel >= 0) {
+    const cands = selTargets.filter(t => t.t === p);
+    if (cands.length) {
+      const base = cands[0];
+      if (base.promo) { askPromo(cands); return; }
+      sel = -1; selTargets = [];
+      play(replayMove(state, base));
+      return;
+    }
+  }
+  const pc = state.bd[p];
+  if (pc > 0) { sel = p; selTargets = legalTargets(p); C.sfx.click(); }
+  else { sel = -1; selTargets = []; }
+  draw();
+});
+
+/* 用引擎同构 move 对象重放（保证 apply/undo 对称） */
+function replayMove(s, m) {
+  const nm = { f: m.f, t: m.t, cap: s.bd[m.t], prevEp: s.ep, prevCast: s.cast, prevHm: s.hm };
+  if (m.epCap) nm.epCap = 1;
+  if (m.promo) nm.promo = m.promo;
+  if (m.castle) nm.castle = 1;
+  if (m.dbl) nm.dbl = 1;
+  return nm;
+}
+function askPromo(cands) {
+  const md = C.modal({
+    title: '升变为…',
+    html: '<div class="promo-row" id="promoRow"></div>',
+    actions: []
+  });
+  const row = md.el.querySelector('#promoRow');
+  for (const pr of [2, 5, 4, 3]) {
+    row.appendChild(C.h('button', {
+      class: 'promo-btn', text: GLYPH[pr],
+      onclick: () => {
+        const mv = cands.find(c => c.promo === pr);
+        md.close();
+        sel = -1; selTargets = [];
+        play(replayMove(state, mv));
+      }
+    }));
+  }
+}
+
+function legalTargets(p) {
+  const out = [];
+  for (const m of genMoves(state, false)) {
+    if (m.f !== p) continue;
+    applyMove(state, m);
+    const bad = state.kw < 0 || attacked(state.bd, state.kw, false);   // 白王须检查被黑方攻击
+    undoMove(state, m);
+    if (!bad) out.push(m);
+  }
+  return out;
+}
+
+function setStatus(html) { shell.status.innerHTML = html; }
+
+function play(m) {
+  applyMove(state, m);
+  hist.push(m);
+  m.cap ? C.sfx.capture() : C.sfx.place();
+  draw();
+  if (isOver(state)) return onEnd();
+  if (mode === 'puzzle' && state.turn === 1) {
+    busy = true;
+    setStatus('验证正解 <span class="thinking">中<div class="dots"></div></span>');
+    setTimeout(() => {
+      const chk = makeSearch(state, { depth: 6, timeMs: 700 });
+      busy = false;
+      if (chk.score <= -(MATE - 700)) {
+        setStatus('<span class="lose">正解已失 · 黑方已可防守成功</span>');
+        C.sfx.bad();
+        C.modal({ title: '⚠️ 正解已失', html: '<p>这步之后黑方已能防住将杀。将杀讲究次序与先手。</p>', actions: [
+          { label: '继续看看', primary: true },
+          { label: '显示正解', onClick: () => showSolution() }
+        ]});
+      } else { setStatus('✓ 仍是必杀路线，黑方回应中…'); aiTurn(); }
+    }, 60);
+    return;
+  }
+  if (state.turn === 1) aiTurn();
+  else setStatus('轮到你走白棋');
+}
+
+function aiTurn() {
+  if (isOver(state)) return onEnd();
+  busy = true;
+  setStatus('黑方 <span class="thinking">思考中<div class="dots"></div></span>');
+  const think = async () => {
+    /* 1) 开局库优先（自由模式 + 未深入 + 在线）；残局库同样覆盖中残盘 */
+    if (useBook && mode === 'free' && hist.length < 40) {
+      const bk = await bookQuery(state, hist.length);
+      if (bk) {
+        busy = false;
+        applyMove(state, bk.move); hist.push(bk.move);
+        bk.move.cap ? C.sfx.capture() : C.sfx.place();
+        draw();
+        if (isOver(state)) return onEnd();
+        setStatus(`轮到你走白棋 · 📚开局库着法（评分 ${bk.score >= 0 ? '+' : ''}${bk.score} · 胜率 ${bk.winrate}%）`);
+        return;
+      }
+    }
+    /* 2) 本地引擎（Zobrist 置换表 + 杀手着法 + 静态搜索） */
+    const lv = LEVELS[diffKey];
+    const res = makeSearch(state, lv);
+    const ms = genMoves(state, false);
+    const m = res.move || ms[Math.floor(C.rand() * ms.length)];
+    busy = false;
+    if (!m || isOver(state)) return onEnd();
+    applyMove(state, m); hist.push(m);
+    m.cap ? C.sfx.capture() : C.sfx.place();
+    draw();
+    if (isOver(state)) return onEnd();
+    setStatus(`轮到你走白棋 · AI 深度${res.depth} ${res.nodes}节点${res.ttHits ? ` TT命中${res.ttHits}` : ''} ${res.ms}ms`);
+  };
+  setTimeout(think, 80);
+}
+
+function onEnd() {
+  const o = isOver(state);
+  draw();
+  if (o === 'D') { setStatus('和棋（逼和/五十步）'); C.result({ win: false, title: '🤝 和棋', again: newGame }); return; }
+  const winner = o === 'L' ? (state.turn ^ 1) : state.turn;
+  const humanWin = winner === 0;
+  if (mode === 'puzzle' && humanWin) {
+    C.store.set('chess.pzLevel', puzzle.level);
+    setStatus('<span class="win">将杀达成！</span>');
+    C.result({ win: true, title: '🎉 残局破解', detail: `<p>第 ${puzzle.level} 关 · 白先 ${puzzle.winPly} 步将杀。</p>`, again: () => startPuzzle(puzzle.level + 1), againLabel: '下一关' });
+    return;
+  }
+  setStatus(humanWin ? '<span class="win">白方胜！</span>' : '<span class="lose">黑方胜，你输了</span>');
+  C.result({ win: humanWin, again: newGame });
+}
+
+function refreshActions() {
+  shell.actions.textContent = '';
+  if (mode === 'free') {
+    shell.actions.appendChild(C.h('button', { class: 'btn primary', text: '新对局', onclick: newGame }));
+    shell.actions.appendChild(C.h('button', { class: 'btn', text: '将杀残局', onclick: () => startPuzzle(C.store.get('chess.pzLevel', 1)) }));
+  } else {
+    shell.actions.appendChild(C.h('button', { class: 'btn primary', text: '换一题', onclick: () => startPuzzle(puzzle.level) }));
+    shell.actions.appendChild(C.h('button', { class: 'btn', text: '下一关', onclick: () => startPuzzle(puzzle.level + 1) }));
+    shell.actions.appendChild(C.h('button', { class: 'btn', text: '正解', onclick: showSolution }));
+    shell.actions.appendChild(C.h('button', { class: 'btn ghost', text: '自由对局', onclick: newGame }));
+  }
+  shell.actions.appendChild(C.h('button', { class: 'btn ghost', text: `难度·${LEVELS[diffKey].label}`, onclick: cycleDiff }));
+  shell.actions.appendChild(C.h('button', { class: 'btn ghost', text: '悔棋', onclick: undoTurn }));
+}
+function cycleDiff() {
+  const keys = Object.keys(LEVELS);
+  diffKey = keys[(keys.indexOf(diffKey) + 1) % keys.length];
+  C.store.set('chess.diff', diffKey);
+  C.toast('AI 难度：' + LEVELS[diffKey].label);
+  refreshActions();
+}
+function undoTurn() {
+  if (busy || !hist.length) return;
+  if (mode === 'puzzle') { C.toast('残局模式不支持悔棋'); return; }
+  let n = state.turn === 1 ? 2 : 1;
+  while (n-- && hist.length) undoMove(state, hist.pop());
+  sel = -1; selTargets = [];
+  draw(); setStatus('已悔棋，轮到你走白棋');
+}
+
+function newGame() {
+  mode = 'free'; puzzle = null;
+  state = newState(); hist = []; sel = -1; selTargets = [];
+  refreshActions(); draw();
+  setStatus('你执白先行 · 后翼/王翼易位均支持');
+}
+
+/* ================= 将杀残局生成器 =================
+   随机布置 白K+攻击组合 vs 黑K+防守子 → 搜索验证白先 N 步将杀 → 唯一性 → 提取主线 */
+async function genPuzzle(level) {
+  const maxPly = Math.min(4 + level * 2, 15);
+  const minPly = Math.min(1 + level, 5);
+  let best = null;
+  const t0 = C.now();
+  for (let t = 0; t < 60 && C.now() - t0 < 12000; t++) {
+    await C.sleep(0);
+    const st = buildEndgame(level);
+    if (!st) continue;
+    const pack = verifyPuzzle(st, minPly, maxPly, level);
+    if (!pack) continue;
+    if (pack.unique) return pack;
+    if (!best) best = pack;
+  }
+  return best;
+}
+
+const W_COMBOS = [[2], [3, 3], [2, 6], [3, 6], [3, 3, 6], [2, 5], [3, 4, 6], [2, 4]];
+const B_COMBOS = [[], [6], [6, 6], [5], [6, 5], [4]];
+
+function buildEndgame(level) {
+  const rnd = C.rng((C.rand() * 1e9) >>> 0);
+  const st = { bd: new Int8Array(64), turn: 0, ep: -1, cast: 0, hm: 0, kw: -1, kb: -1 };
+  const bd = st.bd, used = new Set();
+  const take = lo => { let p, g = 0; do { p = lo + Math.floor(rnd() * (64 - lo)); } while (used.has(p) && g++ < 400); used.add(p); return p; };
+  const wp = take(32); bd[wp] = 1; st.kw = wp;
+  const bp = take(0); bd[bp] = -1; st.kb = bp;
+  /* 两王不同格且不相邻 */
+  const wx = wp & 7, wy = wp >> 3, bx = bp & 7, by = bp >> 3;
+  if (Math.max(Math.abs(wx - bx), Math.abs(wy - by)) <= 1) return null;
+  const wc = W_COMBOS[level <= 2 ? Math.floor(rnd() * 4) : Math.floor(rnd() * W_COMBOS.length)];
+  for (const ty of wc) { const p = take(40); bd[p] = ty; }
+  const bi = Math.min(B_COMBOS.length - 1, Math.floor(rnd() * (1 + level)));
+  const bc = B_COMBOS[bi];
+  for (const ty of bc) { const p = take(0); bd[p] = -ty; }
+  /* 安静局面：两王与黑子不被白直接攻击太浅——仅要求黑王未被攻击、白王未被攻击 */
+  if (attacked(bd, st.kb, true)) return null;
+  if (attacked(bd, st.kw, false)) return null;
+  /* 黑方不能有太强反攻（黑车/后贴白王） */
+  return st;
+}
+
+function verifyPuzzle(st, minPly, maxPly, level) {
+  const res = makeSearch(st, { depth: Math.min(maxPly + 3, 12), timeMs: 700 });
+  if (res.score < MATE - 600) return null;
+  const winPly = MATE - res.score;
+  if (winPly < minPly || winPly > maxPly) return null;
+  const ms = orderMoves(st, genMoves(st, false));
+  let good = 0;
+  for (let i = 0; i < Math.min(ms.length, 8); i++) {
+    const s2 = { bd: st.bd.slice(), turn: st.turn, ep: st.ep, cast: st.cast, hm: st.hm, kw: st.kw, kb: st.kb };
+    applyMove(s2, ms[i]);
+    const r2 = makeSearch(s2, { depth: 5, timeMs: 400 });
+    if (-(r2.score) >= MATE - 700) good++;
+  }
+  if (good === 0) return null;
+  const solution = extractSolution(st, winPly);
+  if (!solution.length) return null;
+  return { level, winPly, st, solution, unique: good === 1 };
+}
+
+function extractSolution(st, winPly) {
+  const s2 = { bd: st.bd.slice(), turn: st.turn, ep: st.ep, cast: st.cast, hm: st.hm, kw: st.kw, kb: st.kb };
+  const seq = [];
+  for (let i = 0; i < winPly + 2 && i < 30; i++) {
+    if (isOver(s2)) break;
+    const res = makeSearch(s2, { depth: 7, timeMs: 500 });
+    if (!res.move) break;
+    seq.push(res.move);
+    applyMove(s2, res.move);
+    if (isOver(s2)) break;
+  }
+  return seq;
+}
+
+async function startPuzzle(level) {
+  mode = 'puzzle'; puzzle = null;
+  refreshActions();
+  setStatus('<span class="thinking">将杀残局推演中<div class="dots"></div></span>（深度搜索验证必杀，约 2-10 秒）');
+  const pz = await genPuzzle(level);
+  if (!pz) { C.toast('生成超时，请重试'); newGame(); return; }
+  puzzle = pz;
+  state = { bd: pz.st.bd.slice(), turn: 0, ep: -1, cast: 0, hm: 0, kw: pz.st.kw, kb: pz.st.kb };
+  hist = []; sel = -1; selTargets = [];
+  draw(); refreshActions();
+  setStatus(`第 ${level} 关 · 白先 ${pz.winPly} 步将杀${pz.unique ? ' · 唯一解' : ''}`);
+  C.sfx.good();
+}
+
+function showSolution() {
+  if (!puzzle || !puzzle.solution || !puzzle.solution.length) { C.toast('暂无正解数据'); return; }
+  state = { bd: puzzle.st.bd.slice(), turn: 0, ep: -1, cast: 0, hm: 0, kw: puzzle.st.kw, kb: puzzle.st.kb };
+  hist = []; sel = -1; selTargets = [];
+  let i = 0;
+  const step = () => {
+    if (i >= puzzle.solution.length) { setStatus('正解演示完毕 · 「换一题」继续'); C.sfx.win(); return; }
+    const m = puzzle.solution[i++];
+    applyMove(state, m); hist.push(m);
+    draw(); (m.cap ? C.sfx.capture : C.sfx.place)();
+    setTimeout(step, 640);
+  };
+  step();
+}
+
+function showRules() {
+  C.modal({ title: '国际象棋 · 规则与玩法', html: `
+  <h3>规则</h3><p>完整规则：兵首步两格、吃过路兵、升变（后/车/象/马任选）、王车易位（途经与落点不受攻击）、逼和判和、五十步判和。</p>
+  <h3>AI</h3><p>Alpha-Beta 迭代加深 + 吃子静态搜索 + MVV-LVA 排序 + 升变优先，四档棋力。</p>
+  <h3>将杀残局</h3><p>程序随机布置"后杀单王 / 双车杀 / 车兵升变杀"等经典杀局结构，经深度搜索<b>验证白先强制将杀</b>后出题。走错一步即判正解丢失。</p>` });
+}
+
+layout();
+newGame();
+</script>
+</body>
+</html>

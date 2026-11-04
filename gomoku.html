@@ -1,0 +1,721 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#0a2a25">
+<title>五子棋 · 强AI对弈 + 残局挑战</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230f4038'/%3E%3Ccircle cx='32' cy='32' r='14' fill='%23111'/%3E%3Ccircle cx='27' cy='27' r='4' fill='%23555'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="assets/style.css">
+<style>
+#boardBox { position: relative; line-height: 0; }
+#pv { position: absolute; border: 2px solid rgba(240,198,116,.9); border-radius: 50%; pointer-events: none; display: none; box-shadow: 0 0 10px rgba(240,198,116,.6); }
+.tag-line { display:flex; gap:6px; margin-bottom:8px; flex-wrap:wrap; justify-content:center; }
+</style>
+</head>
+<body>
+<script src="assets/common.js"></script>
+<script>
+'use strict';
+/* ================= 五子棋 · 引擎 =================
+   黑=1 白=2，turn 交替；窗口法棋型评估 + 束宽迭代加深搜索 */
+const N = 15, EMPTY = 0, BLACK = 1, WHITE = 2;
+const MATE = 1000000;
+
+/* 预计算所有 5 连窗口（横竖斜） */
+const WINDOWS = [];
+(function () {
+  const dirs = [[1, 0], [0, 1], [1, 1], [1, -1]];
+  for (const [dx, dy] of dirs) {
+    for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+      const ex = x + dx * 4, ey = y + dy * 4;
+      if (ex < 0 || ex >= N || ey < 0 || ey >= N) continue;
+      const w = [];
+      for (let i = 0; i < 5; i++) w.push((y + dy * i) * N + (x + dx * i));
+      WINDOWS.push(w);
+    }
+  }
+})();
+
+const WIN_SCORE = [0, 24, 480, 5200, 60000, MATE * 10];  // n 子 + 窗口纯净
+function evalBoard(bd, me) {
+  /* 返回 me 视角分数：窗口纯净计数（跳型自动涵盖） */
+  let sMe = 0, sOp = 0;
+  const op = 3 - me;
+  for (let wi = 0; wi < WINDOWS.length; wi++) {
+    const w = WINDOWS[wi];
+    let cMe = 0, cOp = 0;
+    for (let i = 0; i < 5; i++) {
+      const v = bd[w[i]];
+      if (v === me) cMe++; else if (v === op) cOp++;
+    }
+    if (cMe && cOp) continue;
+    if (cMe) sMe += WIN_SCORE[cMe];
+    else if (cOp) sOp += WIN_SCORE[cOp];
+  }
+  return sMe * 1.12 - sOp;   // 行动方先手加成
+}
+
+function fiveAt(bd, p) {
+  const c = bd[p], x = p % N, y = (p / N) | 0;
+  const dirs = [[1, 0], [0, 1], [1, 1], [1, -1]];
+  for (const [dx, dy] of dirs) {
+    let cnt = 1;
+    for (let i = 1; i < 5; i++) { const nx = x + dx * i, ny = y + dy * i; if (nx < 0 || nx >= N || ny < 0 || ny >= N || bd[ny * N + nx] !== c) break; cnt++; }
+    for (let i = 1; i < 5; i++) { const nx = x - dx * i, ny = y - dy * i; if (nx < 0 || nx >= N || ny < 0 || ny >= N || bd[ny * N + nx] !== c) break; cnt++; }
+    if (cnt >= 5) return true;
+  }
+  return false;
+}
+
+/* 点位启发：假设 p 方在 (x,y) 落子的棋型价值 */
+function pointScore(bd, x, y, p) {
+  const op = 3 - p;
+  let total = 0;
+  const dirs = [[1, 0], [0, 1], [1, 1], [1, -1]];
+  for (const [dx, dy] of dirs) {
+    for (let off = -4; off <= 0; off++) {
+      let cMe = 0, block = false;
+      for (let i = 0; i < 5; i++) {
+        const nx = x + dx * (off + i), ny = y + dy * (off + i);
+        if (nx < 0 || nx >= N || ny < 0 || ny >= N) { block = true; break; }
+        const v = bd[ny * N + nx];
+        if (v === op) { block = true; break; }
+        if (v === p) cMe++;
+      }
+      if (!block) { cMe++; total += WIN_SCORE[cMe]; }  // 含自身
+    }
+  }
+  return total;
+}
+
+/* —— 状态与走法 —— */
+function newState() {
+  return { bd: new Int8Array(N * N), turn: BLACK, last: -1, cnt: 0 };
+}
+function applyMv(s, m) { s.bd[m.p] = s.turn; s.last = m.p; s.turn = 3 - s.turn; s.cnt++; }
+function undoMv(s, m) { s.bd[m.p] = 0; s.last = m.prev; s.turn = 3 - s.turn; s.cnt--; }
+
+let CUR_K = 12;
+function genMoves(s) {
+  const bd = s.bd, me = s.turn, op = 3 - me;
+  if (s.cnt === 0) return [{ p: 112, prev: -1 }];
+  const cands = [];
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    if (bd[y * N + x] !== EMPTY) continue;
+    let near = false;
+    for (let dy = -2; dy <= 2 && !near; dy++) {
+      const ny = y + dy; if (ny < 0 || ny >= N) continue;
+      for (let dx = -2; dx <= 2; dx++) {
+        const nx = x + dx; if (nx < 0 || nx >= N) continue;
+        if (bd[ny * N + nx] !== EMPTY) { near = true; break; }
+      }
+    }
+    if (near) cands.push(x + y * N);
+  }
+  const scored = cands.map(p => {
+    const x = p % N, y = (p / N) | 0;
+    const atk = pointScore(bd, x, y, me), def = pointScore(bd, x, y, op);
+    return { p, prev: s.last, v: atk * 1.15 + def * 0.9 };
+  });
+  scored.sort((a, b) => b.v - a.v);
+  return scored.slice(0, CUR_K);
+}
+
+function overFn(s) {
+  if (s.last >= 0 && fiveAt(s.bd, s.last)) return 'L';   // 上一手(对方)成五
+  if (s.cnt === N * N) return 'D';
+  return null;
+}
+
+function makeSearch(state, opt) {
+  CUR_K = opt.K || 12;
+  return C.search({
+    root: state,
+    moves: genMoves, apply: applyMv, undo: undoMv,
+    evaluate: s => evalBoard(s.bd, s.turn),
+    over: overFn,
+    maxDepth: opt.depth, timeMs: opt.timeMs, noise: opt.noise || 0,
+    clone: s => ({ bd: s.bd.slice(), turn: s.turn, last: s.last, cnt: s.cnt }),
+    fastRoot: false
+  });
+}
+
+const LEVELS = {
+  easy:   { label: '新手', depth: 2,  timeMs: 150,  K: 8,  noise: 900 },
+  normal: { label: '中等', depth: 4,  timeMs: 400,  K: 10 },
+  hard:   { label: '困难', depth: 6,  timeMs: 800,  K: 12 },
+  master: { label: '大师', depth: 10, timeMs: 1200, K: 14 }
+};
+
+/* ================= VCF/VCT 算杀器（gomocalc 同源原理） =================
+   VCF：连续冲四（对手唯一应点，强制递归）→ 完全精确
+   VCT：连续威胁（冲四 + 活三，对手多防点全枚举）→ 强攻击检测
+   均从"我方先手"出发；对手反四能力在防点集合中一并考虑 */
+const D4 = [[1, 0], [0, 1], [1, 1], [1, -1]];
+
+/* 落 c 于 p 后的威胁：five 直接成五；fours 五点点位；threes 活三窗口空点 */
+function threatAfter(bd, p, c) {
+  const x = p % N, y = (p / N) | 0;
+  bd[p] = c;
+  let five = false;
+  const fourPts = new Set();
+  const threePts = new Set();
+  for (const [dx, dy] of D4) {
+    for (let off = -4; off <= 0; off++) {
+      let mine = 0, empty = 0, ep = -1, ok = true;
+      for (let i = 0; i < 5; i++) {
+        const nx = x + dx * (off + i), ny = y + dy * (off + i);
+        if (nx < 0 || nx >= N || ny < 0 || ny >= N) { ok = false; break; }
+        const v = bd[ny * N + nx];
+        if (v === c) mine++;
+        else if (v === EMPTY) { empty++; ep = ny * N + nx; }
+        else { ok = false; break; }
+      }
+      if (!ok) continue;
+      if (mine === 5) five = true;
+      else if (mine === 4 && empty === 1) fourPts.add(ep);
+      else if (mine === 3 && empty === 2) threePts.add(ep);
+    }
+  }
+  bd[p] = EMPTY;
+  return { five, fours: [...fourPts], threes: [...threePts] };
+}
+/* 邻近空点（距任一子曼哈顿/切比雪夫 ≤2） */
+function nearEmpties(bd) {
+  const out = [];
+  let any = false;
+  for (let i = 0; i < N * N; i++) if (bd[i]) { any = true; break; }
+  if (!any) return [112];
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    if (bd[y * N + x] !== EMPTY) continue;
+    let near = false;
+    for (let dy = -2; dy <= 2 && !near; dy++) {
+      const ny = y + dy; if (ny < 0 || ny >= N) continue;
+      for (let dx = -2; dx <= 2; dx++) {
+        const nx = x + dx; if (nx < 0 || nx >= N) continue;
+        if (bd[ny * N + nx] !== EMPTY) { near = true; break; }
+      }
+    }
+    if (near) out.push(y * N + x);
+  }
+  return out;
+}
+function oppCanFive(bd, opp) {
+  for (const q of nearEmpties(bd)) if (threatAfter(bd, q, opp).five) return true;
+  return false;
+}
+/* VCF：连续冲四杀。返回我方第一手点位，无杀返回 -1 */
+function vcfSearch(bd, c, depth, deadline) {
+  if (C.now() > deadline) return -1;
+  const opp = 3 - c;
+  const cands = nearEmpties(bd);
+  for (const p of cands) if (threatAfter(bd, p, c).five) return p;
+  if (depth <= 0) return -1;
+  /* 对手有直接成五 → 我先冲四也没用（对手直接五连） */
+  for (const p of cands) {
+    const t = threatAfter(bd, p, c);
+    if (!t.fours.length) continue;
+    if (oppCanFive(bd, opp)) return -1;
+    bd[p] = c;
+    if (t.fours.length >= 2) { bd[p] = EMPTY; return p; }   // 双冲四/活四必胜
+    const g = t.fours[0];
+    bd[g] = opp;                                            // 对手唯一应点
+    const sub = vcfSearch(bd, c, depth - 2, deadline);
+    bd[g] = EMPTY; bd[p] = EMPTY;
+    if (sub >= 0) return p;
+  }
+  return -1;
+}
+/* 活三防守点：威胁窗口内空点 ∪ 对手反冲四点 */
+function defendPoints(bd, p, c, opp) {
+  const set = new Set();
+  const x = p % N, y = (p / N) | 0;
+  bd[p] = c;
+  for (const [dx, dy] of D4) {
+    for (let off = -4; off <= 0; off++) {
+      let mine = 0, empty = 0, ok = true;
+      const cells = [];
+      for (let i = 0; i < 5; i++) {
+        const nx = x + dx * (off + i), ny = y + dy * (off + i);
+        if (nx < 0 || nx >= N || ny < 0 || ny >= N) { ok = false; break; }
+        const v = bd[ny * N + nx];
+        cells.push([nx, ny, v]);
+        if (v === c) mine++;
+        else if (v === EMPTY) empty++;
+        else { ok = false; break; }
+      }
+      if (ok && mine === 3 && empty === 2) {
+        for (const [nx, ny, v] of cells) if (v === EMPTY) set.add(ny * N + nx);
+        /* 窗外侧一格 */
+        const o1x = x + dx * (off - 1), o1y = y + dy * (off - 1);
+        const o2x = x + dx * (off + 5), o2y = y + dy * (off + 5);
+        if (o1x >= 0 && o1x < N && o1y >= 0 && o1y < N && bd[o1y * N + o1x] === EMPTY) set.add(o1y * N + o1x);
+        if (o2x >= 0 && o2x < N && o2y >= 0 && o2y < N && bd[o2y * N + o2x] === EMPTY) set.add(o2y * N + o2x);
+      }
+    }
+  }
+  bd[p] = EMPTY;
+  /* 对手反四点（以攻代守） */
+  for (const q of nearEmpties(bd)) {
+    const t = threatAfter(bd, q, opp);
+    if (t.fours.length || t.five) set.add(q);
+    if (set.size > 24) break;
+  }
+  return [...set].slice(0, 12);
+}
+/* VCT：连续威胁杀（冲四/活三）。返回第一手点位或 -1 */
+function vctSearch(bd, c, depth, deadline) {
+  if (C.now() > deadline) return -1;
+  const opp = 3 - c;
+  const cands = nearEmpties(bd);
+  for (const p of cands) if (threatAfter(bd, p, c).five) return p;
+  if (depth <= 0) return -1;
+  /* 先看 VCF（更快更精确） */
+  const v = vcfSearch(bd, c, depth, deadline);
+  if (v >= 0) return v;
+  for (const p of cands) {
+    const t = threatAfter(bd, p, c);
+    const isFour = t.fours.length > 0, isThree = t.threes.length > 0;
+    if (!isThree) continue;               // 纯四已在 VCF 处理
+    if (oppCanFive(bd, opp)) return -1;
+    bd[p] = c;
+    const defenses = defendPoints(bd, p, c, opp);
+    let allFail = defenses.length > 0;
+    for (const g of defenses) {
+      bd[g] = opp;
+      const sub = vctSearch(bd, c, depth - 2, deadline);
+      bd[g] = EMPTY;
+      if (sub < 0) { allFail = false; break; }
+    }
+    bd[p] = EMPTY;
+    if (allFail) return p;
+  }
+  return -1;
+}
+
+/* ================= UI ================= */
+const shell = C.shell({ title: '五子棋', barActions: [
+  { label: '🔊', onClick: e => { const m = C.sfx.toggle(); e.target.textContent = m ? '🔇' : '🔊'; } },
+  { label: '规则', onClick: showRules }
+]});
+let state = newState();
+let hist = [];
+let mode = 'free';          // free | puzzle
+let puzzle = null;          // {level, winPly, solution:[p...], failed}
+let diffKey = C.store.get('gomoku.diff', 'hard');
+let busy = false;
+let boardPx = 340;
+
+const boardBox = C.h('div', { id: 'boardBox' });
+const canvas = C.h('canvas', { class: 'board' });
+boardBox.appendChild(canvas);
+shell.main.appendChild(boardBox);
+
+function layout() {
+  const maxW = Math.min(window.innerWidth - 24, 560);
+  const maxH = window.innerHeight - 210;
+  boardPx = Math.max(240, Math.min(maxW, maxH));
+  const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+  canvas.width = boardPx * dpr; canvas.height = boardPx * dpr;
+  canvas.style.width = canvas.style.height = boardPx + 'px';
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  draw();
+}
+window.addEventListener('resize', layout);
+
+function draw(animP) {
+  const ctx = canvas.getContext('2d');
+  const S = boardPx, pad = S / (N + 1), cell = (S - pad * 2) / (N - 1);
+  ctx.clearRect(0, 0, S, S);
+  /* 木色棋盘 */
+  const g = ctx.createLinearGradient(0, 0, S, S);
+  g.addColorStop(0, '#d8a35c'); g.addColorStop(.5, '#c98f45'); g.addColorStop(1, '#b87d38');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, S, S);
+  ctx.strokeStyle = 'rgba(70,40,10,.75)'; ctx.lineWidth = 1;
+  for (let i = 0; i < N; i++) {
+    const t = pad + i * cell;
+    ctx.beginPath(); ctx.moveTo(pad, t); ctx.lineTo(S - pad, t); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(t, pad); ctx.lineTo(t, S - pad); ctx.stroke();
+  }
+  ctx.lineWidth = 2.2;
+  ctx.strokeRect(pad, pad, S - pad * 2, S - pad * 2);
+  /* 星位 */
+  ctx.fillStyle = 'rgba(60,32,8,.9)';
+  for (const [sx, sy] of [[3, 3], [11, 3], [7, 7], [3, 11], [11, 11]]) {
+    ctx.beginPath(); ctx.arc(pad + sx * cell, pad + sy * cell, S / 130 + 1.6, 0, 7); ctx.fill();
+  }
+  /* 棋子 */
+  const r = cell * 0.44;
+  for (let p = 0; p < N * N; p++) {
+    const v = state.bd[p]; if (!v) continue;
+    const x = pad + (p % N) * cell, y = pad + ((p / N) | 0) * cell;
+    const isAnim = p === animP;
+    const rr = r * (isAnim ? 1 : 1);
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,.4)'; ctx.shadowBlur = cell * .18; ctx.shadowOffsetY = cell * .07;
+    const gg = ctx.createRadialGradient(x - rr * .35, y - rr * .38, rr * .1, x, y, rr);
+    if (v === BLACK) { gg.addColorStop(0, '#5a5a5a'); gg.addColorStop(.4, '#1c1c1c'); gg.addColorStop(1, '#000'); }
+    else { gg.addColorStop(0, '#ffffff'); gg.addColorStop(.55, '#f2efe6'); gg.addColorStop(1, '#c9c4b4'); }
+    ctx.fillStyle = gg;
+    ctx.beginPath(); ctx.arc(x, y, rr, 0, 7); ctx.fill();
+    ctx.restore();
+  }
+  /* 最后一手标记 */
+  if (state.last >= 0) {
+    const x = pad + (state.last % N) * cell, y = pad + ((state.last / N) | 0) * cell;
+    ctx.strokeStyle = state.bd[state.last] === BLACK ? '#ff5d5d' : '#c02c2c';
+    ctx.lineWidth = 2.4;
+    ctx.beginPath(); ctx.arc(x, y, r * .46, 0, 7); ctx.stroke();
+  }
+}
+
+canvas.addEventListener('pointerdown', e => {
+  if (busy || state.turn !== BLACK) return;
+  const pos = C.evPos(e, canvas);
+  const S = boardPx, pad = S / (N + 1), cell = (S - pad * 2) / (N - 1);
+  const gx = Math.round((pos.x - pad) / cell), gy = Math.round((pos.y - pad) / cell);
+  if (gx < 0 || gx >= N || gy < 0 || gy >= N) return;
+  const p = gy * N + gx;
+  if (state.bd[p] !== EMPTY) return;
+  play({ p, prev: state.last });
+});
+
+function play(m) {
+  applyMv(state, m);
+  hist.push(m);
+  C.sfx.place();
+  draw(m.p);
+  if (overFn(state)) return onEnd();
+  if (mode === 'puzzle' && state.turn === WHITE) {
+    /* 残局：验证玩家这步之后是否仍必胜 */
+    busy = true; setStatus('验证正解 <span class="thinking">中<div class="dots"></div></span>');
+    setTimeout(() => {
+      const chk = makeSearch(state, { depth: 8, K: 12, timeMs: 700 });
+      busy = false;
+      if (chk.score >= MATE - 500) { setStatus('✓ 仍是必胜路线，AI 回应中…'); aiTurn(); }
+      else {
+        puzzle.failed = true;
+        C.sfx.bad();
+        C.modal({ title: '⚠️ 正解已失', html: '<p>这步棋之后 AI 已能防守成功。残局讲究步步紧逼，一着不慎满盘皆输。</p>', actions: [
+          { label: '再看一遍局面', primary: true },
+          { label: '显示正解', onClick: () => showSolution() }
+        ]});
+        setStatus('<span class="lose">正解已失 · 可点「正解」查看路线</span>');
+      }
+    }, 60);
+    return;
+  }
+  if (state.turn === WHITE) aiTurn();
+  else setStatus(mode === 'puzzle' && !puzzle ? '' : '轮到你落子（黑）');
+}
+
+function setStatus(html) { shell.status.innerHTML = html; }
+
+function aiTurn() {
+  if (overFn(state)) return onEnd();
+  busy = true;
+  setStatus('AI <span class="thinking">思考中<div class="dots"></div></span>');
+  setTimeout(() => {
+    /* —— 算杀链：VCF 精确杀 → VCT 强攻 → 防对手杀 —— */
+    const smart = diffKey !== 'easy';
+    let killMsg = '';
+    let p = -1;
+    if (smart) {
+      p = vcfSearch(state.bd, WHITE, 16, C.now() + 400);
+      if (p >= 0) killMsg = '⚡VCF 连冲四杀';
+      else if (diffKey === 'hard' || diffKey === 'master') {
+        p = vctSearch(state.bd, WHITE, 9, C.now() + 700);
+        if (p >= 0) killMsg = '⚡VCT 连攻杀';
+      }
+      if (p < 0) {
+        const oppVcf = vcfSearch(state.bd, BLACK, 14, C.now() + 300);
+        if (oppVcf >= 0) { p = oppVcf; killMsg = '🛡 封锁对方冲四杀点'; }
+        else if (diffKey === 'master') {
+          const oppVct = vctSearch(state.bd, BLACK, 7, C.now() + 450);
+          if (oppVct >= 0) { p = oppVct; killMsg = '🛡 封锁对方连攻起点'; }
+        }
+      }
+    }
+    let m;
+    if (p >= 0) {
+      m = { p, prev: state.last };
+    } else {
+      const lv = LEVELS[diffKey];
+      const res = makeSearch(state, lv);
+      m = res.move || genMoves(state)[0];
+      busy = false;
+      applyMv(state, m); hist.push(m);
+      C.sfx.place();
+      draw(m.p);
+      if (overFn(state)) return onEnd();
+      setStatus(`轮到你落子（黑） · AI 深度 ${res.depth} / ${res.nodes} 节点 / ${res.ms}ms`);
+      return;
+    }
+    busy = false;
+    applyMv(state, m); hist.push(m);
+    C.sfx.place();
+    draw(m.p);
+    if (overFn(state)) return onEnd();
+    setStatus(`轮到你落子（黑） · ${killMsg}`);
+  }, 80);
+}
+
+function onEnd() {
+  const o = overFn(state);
+  draw();
+  if (o === 'D') { setStatus('平局（棋盘已满）'); C.result({ win: false, title: '🤝 平局', detail: '', again: newGame }); return; }
+  const humanWin = o === 'L';   // 上一手是黑(玩家)成五 → 行动方白输
+  if (mode === 'puzzle') {
+    if (humanWin) {
+      const lv = puzzle.level + 1;
+      C.store.set('gomoku.pzLevel', puzzle.level);
+      setStatus('<span class="win">残局挑战成功！</span>');
+      C.result({ win: true, title: '🎉 残局破解', detail: `<p>第 ${puzzle.level} 关 · ${puzzle.winPly} 手强制胜。</p>`, stats: `下一关：${lv}`, again: () => startPuzzle(lv), againLabel: '下一关' });
+    }
+    return;
+  }
+  setStatus(humanWin ? '<span class="win">你赢了！五连成阵</span>' : '<span class="lose">AI 五连，你输了</span>');
+  C.result({ win: humanWin, detail: '', again: newGame });
+}
+
+/* —— 按钮区 —— */
+function refreshActions() {
+  shell.actions.textContent = '';
+  if (mode === 'free') {
+    shell.actions.appendChild(C.h('button', { class: 'btn primary', text: '新对局', onclick: newGame }));
+    shell.actions.appendChild(C.h('button', { class: 'btn', text: '残局闯关', onclick: () => startPuzzle(C.store.get('gomoku.pzLevel', 1)) }));
+  } else {
+    shell.actions.appendChild(C.h('button', { class: 'btn primary', text: '换一题', onclick: () => startPuzzle(puzzle.level) }));
+    shell.actions.appendChild(C.h('button', { class: 'btn', text: '下一关', onclick: () => startPuzzle(puzzle.level + 1) }));
+    shell.actions.appendChild(C.h('button', { class: 'btn', text: '正解', onclick: showSolution }));
+    shell.actions.appendChild(C.h('button', { class: 'btn ghost', text: '自由对局', onclick: newGame }));
+  }
+  shell.actions.appendChild(C.h('button', { class: 'btn ghost', text: `难度·${LEVELS[diffKey].label}`, onclick: cycleDiff }));
+  shell.actions.appendChild(C.h('button', { class: 'btn ghost', text: '悔棋', onclick: undoTurn }));
+  shell.actions.appendChild(C.h('button', { class: 'btn ghost', text: '提示', onclick: hint }));
+}
+function cycleDiff() {
+  const keys = Object.keys(LEVELS);
+  diffKey = keys[(keys.indexOf(diffKey) + 1) % keys.length];
+  C.store.set('gomoku.diff', diffKey);
+  C.toast('AI 难度：' + LEVELS[diffKey].label);
+  refreshActions();
+}
+function undoTurn() {
+  if (busy || !hist.length) return;
+  let n = state.turn === WHITE ? 2 : 1;   // 撤到玩家行棋
+  if (mode === 'puzzle') { C.toast('残局模式不支持悔棋'); return; }
+  while (n-- && hist.length) undoMv(state, hist.pop());
+  draw(); setStatus('已悔棋，轮到你落子');
+}
+function hint() {
+  if (busy || state.turn !== BLACK) return;
+  busy = true; setStatus('推演 <span class="thinking">中<div class="dots"></div></span>');
+  setTimeout(() => {
+    const res = makeSearch(state, { depth: 6, K: 12, timeMs: 600 });
+    busy = false;
+    if (res.move) {
+      const x = res.move.p % N, y = (res.move.p / N) | 0;
+      const S = boardPx, pad = S / (N + 1), cell = (S - pad * 2) / (N - 1);
+      const d = cell * 1.05;
+      const pv = C.h('div', { id: 'pv' });
+      pv.style.cssText = `display:block;width:${d}px;height:${d}px;left:${pad + x * cell - d / 2}px;top:${pad + y * cell - d / 2}px`;
+      boardBox.appendChild(pv);
+      setTimeout(() => pv.remove(), 2200);
+      setStatus(`建议落子：${String.fromCharCode(65 + x)}${15 - y}` + (res.score > MATE - 300 ? '（必胜点！）' : ''));
+      C.sfx.good();
+    }
+  }, 60);
+}
+
+function newGame() {
+  mode = 'free'; puzzle = null;
+  state = newState(); hist = [];
+  refreshActions(); draw();
+  setStatus('你执黑先行，五连即胜');
+}
+
+/* ================= 残局生成器 =================
+   主路：噪声自对弈生成自然中局 → 强搜索验证"黑先 N 手必胜"
+   兜底：构造双活三/四三型锋利局面
+   最后做唯一性检查并提取正解主线 */
+async function genPuzzle(level) {
+  const maxPly = Math.min(4 + level * 2, 15);
+  const minPly = Math.min(2 + (level >> 1), 6);
+  let best = null;   // 非唯一解的保底
+  const t0 = C.now();
+  /* 阶段一：自然自对弈局面（5 次） */
+  for (let t = 0; t < 5; t++) {
+    await C.sleep(0);
+    const st = await selfPlayPosition(level);
+    if (!st) continue;
+    const pack = verifyPuzzle(st, minPly, maxPly, level);
+    if (!pack) continue;
+    if (pack.unique) return pack;
+    if (!best) best = pack;
+  }
+  /* 阶段二：四三交叉构造（唯一解高产区，最多 22 次或 12 秒） */
+  for (let t = 0; t < 22 && C.now() - t0 < 10000; t++) {
+    await C.sleep(0);
+    const st = patternPosition(level);
+    if (!st) continue;
+    const pack = verifyPuzzle(st, Math.min(minPly, 3), maxPly, level);
+    if (!pack) continue;
+    if (pack.unique) return pack;
+    if (!best) best = pack;
+  }
+  return best;
+}
+
+function verifyPuzzle(st, minPly, maxPly, level) {
+  const res = makeSearch(st, { depth: Math.min(maxPly + 3, 11), K: 14, timeMs: 800 });
+  if (res.score < MATE - 500) return null;
+  const winPly = MATE - res.score;
+  if (winPly < minPly || winPly > maxPly) return null;
+  /* 唯一性：根节点其余着法中深复搜应明显劣 */
+  CUR_K = 14;
+  const ms = genMoves(st);
+  let good = 0;
+  for (let i = 0; i < Math.min(ms.length, 7); i++) {
+    const s2 = { bd: st.bd.slice(), turn: st.turn, last: st.last, cnt: st.cnt };
+    applyMv(s2, ms[i]);
+    const r2 = makeSearch(s2, { depth: 6, K: 12, timeMs: 380 });
+    if (-(r2.score) >= MATE - 500) good++;
+  }
+  if (good === 0) return null;
+  const solution = extractSolution(st, winPly);
+  if (!solution.length) return null;
+  return { level, winPly, st, solution, unique: good === 1 };
+}
+
+/* 噪声自对弈到随机中局（黑行动），产出自然局面 */
+async function selfPlayPosition(level) {
+  const st = newState();
+  let stopPly = 10 + 2 * (1 + Math.floor(C.rand() * 6)) + 2 * Math.floor(Math.min(level, 5) / 2);
+  if (stopPly % 2) stopPly++;   // 偶数 → 黑行动
+  for (let i = 0; i < stopPly; i++) {
+    if (overFn(st)) return null;
+    const res = makeSearch(st, { depth: 2, K: 9, timeMs: 70, noise: 700 + C.rand() * 1600 });
+    if (!res.move) return null;
+    applyMv(st, res.move);
+    if (i % 4 === 3) await C.sleep(0);
+  }
+  if (overFn(st) || st.turn !== BLACK) return null;
+  /* 锋利度预筛：黑须有强棋型潜力（活三以上），否则大概率无杀 */
+  let sharp = 0;
+  for (let y = 0; y < N && sharp < 5200; y++) for (let x = 0; x < N && sharp < 5200; x++) {
+    if (st.bd[y * N + x] !== EMPTY) continue;
+    const v = pointScore(st.bd, x, y, BLACK);
+    if (v > sharp) sharp = v;
+  }
+  if (sharp < 5200) return null;
+  return st;
+}
+
+/* 构造"四三交叉"型局面：X 点同时成冲四+活三；白精准封杀其余危险点 → 唯一解 */
+function patternPosition(level) {
+  const st = newState();
+  const rnd = C.rng((C.rand() * 1e9) >>> 0);
+  const DIRS = [[0, 1], [1, 0], [1, 1], [1, -1]];
+  const inB = (y, x) => y >= 0 && y < N && x >= 0 && x < N;
+  const put = (y, x, v) => { if (!inB(y, x) || st.bd[y * N + x]) return false; st.bd[y * N + x] = v; st.cnt++; return true; };
+  const Xy = 4 + Math.floor(rnd() * 7), Xx = 4 + Math.floor(rnd() * 7);
+  const d1 = DIRS[Math.floor(rnd() * 4)];
+  const d2 = DIRS[Math.floor(rnd() * 4)];
+  if (d1 === d2) return null;
+  /* 黑：d1 线三连（X 成冲四），d2 线两连（X 成活三） */
+  for (let i = 1; i <= 3; i++) if (!put(Xy + d1[0] * i, Xx + d1[1] * i, BLACK)) return null;
+  for (let i = 1; i <= 2; i++) if (!put(Xy + d2[0] * i, Xx + d2[1] * i, BLACK)) return null;
+  const ring = (y, x) => Math.max(Math.abs(y - Xy), Math.abs(x - Xx)) <= 1;
+  /* 危险点 = 黑一步成四的替代点（不含 X 与其邻域） */
+  const danger = [];
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    if (st.bd[y * N + x] !== EMPTY || ring(y, x)) continue;
+    if (pointScore(st.bd, x, y, BLACK) >= 45000) danger.push([y, x]);
+  }
+  danger.sort((a, b) => (Math.abs(a[0] - Xy) + Math.abs(a[1] - Xx)) - (Math.abs(b[0] - Xy) + Math.abs(b[1] - Xx)));
+  let wN = 0;
+  const wAt = (y, x) => {
+    if (!inB(y, x) || st.bd[y * N + x]) return false;
+    st.bd[y * N + x] = WHITE; st.cnt++; wN++;
+    if (fiveAt(st.bd, y * N + x)) { st.bd[y * N + x] = 0; st.cnt--; wN--; return false; }
+    return true;
+  };
+  /* 封四线远端 → X 成的是"单开口冲四"，逼白必挡 X-d1 */
+  if (!wAt(Xy + d1[0] * 4, Xx + d1[1] * 4)) return null;
+  for (let i = 0; i < danger.length && i < 4; i++) wAt(danger[i][0], danger[i][1]);
+  /* 白补足与黑同数（噪声，远离 X 邻域） */
+  let guard = 0;
+  while (wN < 5 && guard++ < 100) {
+    const ang = rnd() * 6.28, dist = 1.6 + rnd() * 4;
+    const y = Math.round(Xy + Math.sin(ang) * dist), x = Math.round(Xx + Math.cos(ang) * dist);
+    if (!inB(y, x) || ring(y, x) || (y === Xy + d1[0] * 4 && x === Xx + d1[1] * 4)) continue;
+    wAt(y, x);
+  }
+  let b = 0, w = 0;
+  for (let i = 0; i < N * N; i++) { if (st.bd[i] === BLACK) b++; else if (st.bd[i] === WHITE) w++; }
+  if (b !== w || w < 5) return null;
+  st.turn = BLACK;
+  for (let p = 0; p < N * N; p++) if (st.bd[p] && fiveAt(st.bd, p)) return null;
+  return st;
+}
+
+function extractSolution(st, winPly) {
+  const s2 = { bd: st.bd.slice(), turn: st.turn, last: st.last, cnt: st.cnt };
+  const seq = [];
+  for (let i = 0; i < winPly + 1 && i < 24; i++) {
+    if (overFn(s2)) break;
+    const res = makeSearch(s2, { depth: 8, K: 13, timeMs: 450 });
+    if (!res.move) break;
+    seq.push(res.move.p);
+    applyMv(s2, res.move);
+  }
+  return seq;
+}
+
+async function startPuzzle(level) {
+  mode = 'puzzle'; puzzle = null;
+  refreshActions();
+  setStatus('<span class="thinking">残局生成中<div class="dots"></div></span>（强搜索验证唯一解，约 1-5 秒）');
+  const pz = await genPuzzle(level);
+  if (!pz) { C.toast('生成超时，请再试一次'); newGame(); return; }
+  puzzle = pz;
+  state = { bd: pz.st.bd.slice(), turn: BLACK, last: -1, cnt: pz.st.cnt };
+  hist = [];
+  draw(); refreshActions();
+  setStatus(`第 ${level} 关 · 黑先 ${pz.winPly} 手内必胜${pz.unique ? ' · 唯一解' : ''} · 走错即败`);
+  C.sfx.good();
+}
+
+function showSolution() {
+  if (!puzzle || !puzzle.solution || !puzzle.solution.length) { C.toast('暂无正解数据'); return; }
+  const seq = puzzle.solution;
+  state = { bd: puzzle.st.bd.slice(), turn: BLACK, last: -1, cnt: puzzle.st.cnt };
+  hist = [];
+  let i = 0;
+  const step = () => {
+    if (i >= seq.length) { setStatus('正解演示完毕 · 点击「换一题」继续挑战'); C.sfx.win(); return; }
+    applyMv(state, { p: seq[i], prev: state.last });
+    i++;
+    draw(); C.sfx.place();
+    setTimeout(step, 620);
+  };
+  step();
+}
+
+function showRules() {
+  C.modal({ title: '五子棋 · 规则与玩法', html: `
+  <h3>基本规则</h3><p>黑先白后，在 15×15 交叉点落子，先在横、竖、斜任一方向连成 <b>五子及以上</b> 者胜。本对局采用自由规则（无禁手）。</p>
+  <h3>AI</h3><p>四档棋力。AI 使用"棋型窗口评估 + 束宽迭代加深搜索"：活四、冲四、活三等棋型自动识别，进攻优先并强制算杀。难度可在底部切换。</p>
+  <h3>残局闯关</h3><p>由本机实时生成并经深度搜索<b>验证黑先必胜</b>的残局，多数关卡为<b>唯一解</b>。你执黑，必须在指定手数内获胜；走错一步即失去正解路线（AI 会用最强防守惩罚失误）。「正解」按钮可查看 AI 提取的取胜主线。关卡进度自动保存。</p>` });
+}
+
+/* —— 启动 —— */
+layout();
+newGame();
+refreshActions();
+</script>
+</body>
+</html>

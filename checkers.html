@@ -1,0 +1,532 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#0a2a25">
+<title>跳棋 · AI对弈 + 争先残局</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230f4038'/%3E%3Ccircle cx='22' cy='32' r='9' fill='%23f0c674'/%3E%3Ccircle cx='44' cy='28' r='9' fill='%2357b0ff'/%3E%3Ccircle cx='38' cy='44' r='9' fill='%2343d99b'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="assets/style.css">
+<style>
+#boardBox { position: relative; line-height: 0; }
+</style>
+</head>
+<body>
+<script src="assets/common.js"></script>
+<script>
+'use strict';
+/* ================= 中国跳棋引擎（axial 六角星） =================
+   121 点星盘：中央六角(半径4) + 六个三角尖(各10点) */
+const MATE = 1000000;
+const DIRS = [[1, 0], [0, 1], [-1, 1], [-1, 0], [0, -1], [1, -1]];
+const key = (q, r) => q + ',' + r;
+
+/* 建盘：经典 17 行星盘（半格错位三角格点阵），附射 axial (q,r) */
+const CELLS = new Map();
+(function build() {
+  const L = [1, 2, 3, 4, 13, 12, 11, 10, 9, 10, 11, 12, 13, 4, 3, 2, 1];
+  const O = [12, 11, 10, 9, 0, 1, 2, 3, 4, 3, 2, 1, 0, 9, 10, 11, 12];
+  for (let row = 0; row < 17; row++) {
+    for (let i = 0; i < L[row]; i++) {
+      const X = O[row] + 2 * i;
+      const q = (X - row) / 2 - 2, r = row - 8;
+      CELLS.set(key(q, r), { q, r, camp: row < 4 ? 1 : (row > 12 ? 2 : 0), row, X });
+    }
+  }
+})();
+
+
+const inBoard = (q, r) => CELLS.has(key(q, r));
+function* nbrs(q, r) { for (const [dq, dr] of DIRS) { const nq = q + dq, nr = r + dr; if (inBoard(nq, nr)) yield [nq, nr, dq, dr]; } }
+const hexDist = (q1, r1, q2, r2) => (Math.abs(q1 - q2) + Math.abs(r1 - r2) + Math.abs(q1 + r1 - q2 - r2)) / 2;
+
+/* 营地格 */
+const TOP_CAMP = [], BOT_CAMP = [];
+for (const c of CELLS.values()) { if (c.camp === 1) TOP_CAMP.push(c); if (c.camp === 2) BOT_CAMP.push(c); }
+const TOP_APEX = [4, -8], BOT_APEX = [-4, 8];
+
+/* 状态：pcs = [{q,r,side}] side 0=玩家(底→顶) 1=AI(顶→底)；occ Map key→side */
+function newState() {
+  const pcs = [];
+  for (const c of BOT_CAMP) pcs.push({ q: c.q, r: c.r, side: 0 });
+  for (const c of TOP_CAMP) pcs.push({ q: c.q, r: c.r, side: 1 });
+  return { pcs, turn: 0 };
+}
+function occMap(s) {
+  const m = new Map();
+  for (let i = 0; i < s.pcs.length; i++) m.set(key(s.pcs[i].q, s.pcs[i].r), i);
+  return m;
+}
+
+/* 着法生成：单步 + 连跳（BFS） */
+function genMoves(s) {
+  const me = s.turn, occ = occMap(s), out = [];
+  for (let i = 0; i < s.pcs.length; i++) {
+    const p = s.pcs[i];
+    if (p.side !== me) continue;
+    /* 单步 */
+    for (const [nq, nr] of nbrs(p.q, p.r)) {
+      if (!occ.has(key(nq, nr))) out.push({ i, fq: p.q, fr: p.r, tq: nq, tr: nr, jump: 0 });
+    }
+    /* 连跳 */
+    const seen = new Set([key(p.q, p.r)]);
+    const queue = [[p.q, p.r]];
+    while (queue.length) {
+      const [cq, cr] = queue.shift();
+      for (const [jq, jr, dq, dr] of nbrs(cq, cr)) {
+        if (!occ.has(key(jq, jr))) continue;                       // 需跳子
+        const lq = cq + 2 * dq, lr = cr + 2 * dr;
+        const lk = key(lq, lr);
+        if (!inBoard(lq, lr) || occ.has(lk) || seen.has(lk)) continue;
+        seen.add(lk);
+        queue.push([lq, lr]);
+        out.push({ i, fq: p.q, fr: p.r, tq: lq, tr: lr, jump: 1 });
+      }
+    }
+  }
+  return out;
+}
+function applyMv(s, m) {
+  const p = s.pcs[m.i];
+  m.pq = p.q; m.pr = p.r;
+  p.q = m.tq; p.r = m.tr;
+  s.turn ^= 1;
+}
+function undoMv(s, m) {
+  const p = s.pcs[m.i];
+  p.q = m.fq; p.r = m.fr;
+  s.turn ^= 1;
+}
+function won(s, side) {
+  const camp = side === 0 ? TOP_CAMP : BOT_CAMP;
+  let cnt = 0, mine = 0;
+  for (const p of s.pcs) if (p.side === side) {
+    mine++;
+    for (const c of camp) if (c.q === p.q && c.r === p.r) { cnt++; break; }
+  }
+  return mine > 0 && cnt === mine;   // 己方全部棋子入营即胜
+}
+function overFn(s) {
+  if (won(s, s.turn)) return 'W';       // 行动方全部到达
+  if (won(s, s.turn ^ 1)) return 'L';
+  return null;
+}
+
+/* 评估：子到目标营地的最短距离和（越小越好）+ 营内深位奖励 */
+function pieceDist(p, side, s) {
+  /* 目标格加权：深格（离星心远）优先，避免先填浅格堵死深处 —— 值越小越接近完成 */
+  const camp = side === 0 ? TOP_CAMP : BOT_CAMP;
+  const occ = occMap(s);
+  let best = 99;
+  for (const c of camp) {
+    if (occ.has(key(c.q, c.r))) {
+      const idx = occ.get(key(c.q, c.r));
+      if (s.pcs[idx].side === side) continue;      // 自己占的格不再作为目标
+    }
+    const depth = (Math.abs(c.q) + Math.abs(c.r) + Math.abs(c.q + c.r)) / 2;
+    const d = hexDist(p.q, p.r, c.q, c.r) - depth * 0.55;
+    if (d < best) best = d;
+  }
+  if (best === 99) best = 0;
+  return best;
+}
+function evaluate(s) {
+  const me = s.turn;
+  let myD = 0, opD = 0;
+  for (const p of s.pcs) {
+    if (p.side === me) myD += pieceDist(p, me, s);
+    else opD += pieceDist(p, me ^ 1, s);
+  }
+  return (opD - myD) * 10 + (C.rand() - 0.5) * 0.01;
+}
+function orderMoves(s, ms) {
+  /* 推进量大的优先 */
+  for (const m of ms) {
+    const d0 = hexDist(m.fq, m.fr, s.turn === 0 ? TOP_APEX[0] : BOT_APEX[0], s.turn === 0 ? TOP_APEX[1] : BOT_APEX[1]);
+    const d1 = hexDist(m.tq, m.tr, s.turn === 0 ? TOP_APEX[0] : BOT_APEX[0], s.turn === 0 ? TOP_APEX[1] : BOT_APEX[1]);
+    m.o = (d0 - d1) * 10 + (m.jump ? 3 : 0);
+  }
+  ms.sort((a, b) => b.o - a.o);
+  return ms;
+}
+
+const LEVELS = {
+  easy:   { label: '新手', depth: 2, timeMs: 150, noise: 40 },
+  normal: { label: '中等', depth: 3, timeMs: 400 },
+  hard:   { label: '困难', depth: 4, timeMs: 800 },
+  master: { label: '大师', depth: 5, timeMs: 1300 }
+};
+/* Zobrist 风格哈希（棋子序列 + 行动方） */
+function stateHash(s) {
+  let h = s.turn ? 0x9e3779b9 : 0;
+  for (const p of s.pcs) h = (Math.imul(h, 31) + p.q * 197 + p.r * 31 + p.side * 2) | 0;
+  return h;
+}
+const mvKey = m => m.i + ':' + m.fq + ',' + m.fr + '-' + m.tq + ',' + m.tr;
+const TT_C = new Map(), HIST_C = new Map();
+function makeSearch(state, opt) {
+  return C.search({
+    root: state,
+    moves: genMoves, apply: applyMv, undo: undoMv,
+    evaluate, over: overFn, noMoves: 'eval',
+    order: orderMoves,
+    maxDepth: opt.depth || 3,
+    timeMs: opt.timeMs || 500,
+    noise: opt.noise || 0,
+    clone: s => ({ pcs: s.pcs.map(p => ({ q: p.q, r: p.r, side: p.side })), turn: s.turn }),
+    hash: stateHash, moveKey: mvKey,
+    tt: TT_C, hist: HIST_C, killers: [],
+    fastRoot: false
+  });
+}
+
+/* 双方剩余距离和（残局验证用） */
+function distSum(s) {
+  let d0 = 0, d1 = 0;
+  for (const p of s.pcs) {
+    if (p.side === 0) d0 += pieceDist(p, 0, s);
+    else d1 += pieceDist(p, 1, s);
+  }
+  return [d0, d1];
+}
+
+/* ================= UI ================= */
+const shell = C.shell({ title: '跳棋 · 二人对弈', barActions: [
+  { label: '🔊', onClick: e => { const m = C.sfx.toggle(); e.target.textContent = m ? '🔇' : '🔊'; } },
+  { label: '规则', onClick: showRules }
+]});
+let state = newState();
+let hist = [];
+let sel = -1, selMoves = [];
+let mode = 'free', puzzle = null, busy = false;
+let diffKey = C.store.get('cc.diff', 'hard');
+let SZ = 340, CELL_R = 9;
+
+const boardBox = C.h('div', { id: 'boardBox' });
+const canvas = C.h('canvas', { class: 'board' });
+boardBox.appendChild(canvas);
+shell.main.appendChild(boardBox);
+
+function axialPx(q, r) {
+  const c = CELLS.get(key(q, r));
+  const X = c ? c.X : 12, row = c ? c.row : 8;
+  return [SZ / 2 + (X - 12) * CELL_R * 1.01, 26 + row * CELL_R * 1.78];
+}
+function draw() {
+  const ctx = canvas.getContext('2d');
+  const g = ctx.createLinearGradient(0, 0, SZ, SZ);
+  g.addColorStop(0, '#0e3f38'); g.addColorStop(.6, '#0a2f2b'); g.addColorStop(1, '#071f1c');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, SZ, SZ);
+  /* 六个营地底色 */
+  for (const [camp, color] of [[1, 'rgba(240,198,116,.10)'], [2, 'rgba(87,176,255,.10)']]) {
+    ctx.fillStyle = color;
+    for (const c of CELLS.values()) {
+      if (c.camp !== camp) continue;
+      const [x, y] = axialPx(c.q, c.r);
+      ctx.beginPath(); ctx.arc(x, y, CELL_R * 1.25, 0, 7); ctx.fill();
+    }
+  }
+  /* 点位 */
+  for (const c of CELLS.values()) {
+    const [x, y] = axialPx(c.q, c.r);
+    ctx.fillStyle = 'rgba(255,255,255,.22)';
+    ctx.beginPath(); ctx.arc(x, y, CELL_R * .3, 0, 7); ctx.fill();
+  }
+  /* 选中 */
+  if (sel >= 0) {
+    const p = state.pcs[sel];
+    const [x, y] = axialPx(p.q, p.r);
+    ctx.strokeStyle = 'rgba(240,198,116,.95)'; ctx.lineWidth = 2.6;
+    ctx.beginPath(); ctx.arc(x, y, CELL_R * 1.18, 0, 7); ctx.stroke();
+    ctx.fillStyle = 'rgba(67,217,155,.9)';
+    for (const m of selMoves) {
+      const [tx, ty] = axialPx(m.tq, m.tr);
+      ctx.beginPath(); ctx.arc(tx, ty, CELL_R * .38, 0, 7); ctx.fill();
+    }
+  }
+  /* 棋子 */
+  for (let i = 0; i < state.pcs.length; i++) {
+    const p = state.pcs[i];
+    const [x, y] = axialPx(p.q, p.r);
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,.45)'; ctx.shadowBlur = CELL_R * .5; ctx.shadowOffsetY = CELL_R * .18;
+    const gg = ctx.createRadialGradient(x - CELL_R * .3, y - CELL_R * .35, CELL_R * .15, x, y, CELL_R);
+    if (p.side === 0) { gg.addColorStop(0, '#ffe7b3'); gg.addColorStop(.5, '#f0c674'); gg.addColorStop(1, '#a97f36'); }
+    else { gg.addColorStop(0, '#b9dcff'); gg.addColorStop(.5, '#57b0ff'); gg.addColorStop(1, '#2a6db5'); }
+    ctx.fillStyle = gg;
+    ctx.beginPath(); ctx.arc(x, y, CELL_R * .88, 0, 7); ctx.fill();
+    ctx.restore();
+  }
+  /* 最后一步 */
+  if (hist.length) {
+    const m = hist[hist.length - 1];
+    const [x, y] = axialPx(m.tq, m.tr);
+    ctx.strokeStyle = 'rgba(240,198,116,.75)'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(x, y, CELL_R * 1.02, 0, 7); ctx.stroke();
+  }
+}
+
+canvas.addEventListener('pointerdown', e => {
+  if (busy || state.turn !== 0) return;
+  const pos = C.evPos(e, canvas);
+  /* 找最近点位 */
+  let best = null, bd = 1e9;
+  for (const c of CELLS.values()) {
+    const [x, y] = axialPx(c.q, c.r);
+    const d = (x - pos.x) ** 2 + (y - pos.y) ** 2;
+    if (d < bd) { bd = d; best = c; }
+  }
+  if (!best || bd > CELL_R * CELL_R * 4) return;
+  const k = key(best.q, best.r);
+  if (sel >= 0) {
+    const mv = selMoves.find(m => m.tq === best.q && m.tr === best.r);
+    if (mv) { sel = -1; selMoves = []; play(mv); return; }
+  }
+  const idx = state.pcs.findIndex(p => p.side === 0 && p.q === best.q && p.r === best.r);
+  if (idx >= 0) {
+    sel = idx;
+    selMoves = genMoves(state).filter(m => m.i === idx);
+    C.sfx.click();
+  } else { sel = -1; selMoves = []; }
+  draw();
+});
+
+function setStatus(html) { shell.status.innerHTML = html; }
+
+function play(m) {
+  applyMv(state, m);
+  hist.push(m);
+  m.jump ? C.sfx.good() : C.sfx.place();
+  draw();
+  if (overFn(state)) return onEnd();
+  if (mode === 'puzzle' && state.turn === 1) {
+    /* 残局验证：玩家剩余距离仍须严格小于 AI */
+    const [dp, da] = distSum(state);
+    const myLeft = dp, aiLeft = da;
+    if (dp >= da) {
+      setStatus('<span class="lose">领先已失 · AI 将率先到达</span>');
+      C.sfx.bad();
+      C.modal({ title: '⚠️ 争先失败', html: '<p>这步之后 AI 的到达步数已不多于你。跳棋残局讲究每一跳的效率。</p>', actions: [
+        { label: '再试一次', primary: true, onClick: () => startPuzzle(puzzle.level) },
+        { label: '看正解', onClick: () => showSolution() }
+      ]});
+      return;
+    }
+    setStatus(`✓ 保持领先（你 ${myLeft} 手 vs AI ${aiLeft} 手）`);
+  }
+  if (state.turn === 1) aiTurn();
+  else setStatus('轮到你走（金子）');
+}
+
+function aiTurn() {
+  if (overFn(state)) return onEnd();
+  busy = true;
+  setStatus('AI <span class="thinking">思考中<div class="dots"></div></span>');
+  setTimeout(() => {
+    const lv = LEVELS[diffKey];
+    const res = makeSearch(state, lv);
+    const ms = genMoves(state);
+    const m = res.move || ms[0];
+    busy = false;
+    if (!m) return onEnd();
+    applyMv(state, m); hist.push(m);
+    m.jump ? C.sfx.good() : C.sfx.place();
+    draw();
+    if (overFn(state)) return onEnd();
+    setStatus(`轮到你走（金子） · AI 深度${res.depth} ${res.ms}ms`);
+  }, 60);
+}
+
+function onEnd() {
+  draw();
+  const humanWin = won(state, 0);
+  if (mode === 'puzzle' && humanWin) {
+    C.store.set('cc.pzLevel', puzzle.level);
+    C.result({ win: true, title: '🎉 残局取胜', detail: `<p>第 ${puzzle.level} 关 · 你率先全部到达对面营地。</p>`, again: () => startPuzzle(puzzle.level + 1), againLabel: '下一关' });
+    setStatus('<span class="win">率先到达！</span>');
+    return;
+  }
+  setStatus(humanWin ? '<span class="win">你赢了！</span>' : '<span class="lose">AI 先到达，你输了</span>');
+  C.result({ win: humanWin, again: newGame });
+}
+
+function refreshActions() {
+  shell.actions.textContent = '';
+  if (mode === 'free') {
+    shell.actions.appendChild(C.h('button', { class: 'btn primary', text: '新对局', onclick: newGame }));
+    shell.actions.appendChild(C.h('button', { class: 'btn', text: '争先残局', onclick: () => startPuzzle(C.store.get('cc.pzLevel', 1)) }));
+  } else {
+    shell.actions.appendChild(C.h('button', { class: 'btn primary', text: '换一题', onclick: () => startPuzzle(puzzle.level) }));
+    shell.actions.appendChild(C.h('button', { class: 'btn', text: '下一关', onclick: () => startPuzzle(puzzle.level + 1) }));
+    shell.actions.appendChild(C.h('button', { class: 'btn', text: '正解', onclick: showSolution }));
+    shell.actions.appendChild(C.h('button', { class: 'btn ghost', text: '自由对局', onclick: newGame }));
+  }
+  shell.actions.appendChild(C.h('button', { class: 'btn ghost', text: `难度·${LEVELS[diffKey].label}`, onclick: cycleDiff }));
+  shell.actions.appendChild(C.h('button', { class: 'btn ghost', text: '悔棋', onclick: undoTurn }));
+}
+function cycleDiff() {
+  const keys = Object.keys(LEVELS);
+  diffKey = keys[(keys.indexOf(diffKey) + 1) % keys.length];
+  C.store.set('cc.diff', diffKey);
+  C.toast('AI 难度：' + LEVELS[diffKey].label);
+  refreshActions();
+}
+function undoTurn() {
+  if (busy || !hist.length) return;
+  if (mode === 'puzzle') { C.toast('残局模式不支持悔棋'); return; }
+  let n = state.turn === 1 ? 2 : 1;
+  while (n-- && hist.length) undoMv(state, hist.pop());
+  sel = -1; selMoves = [];
+  draw(); setStatus('已悔棋，轮到你走');
+}
+function newGame() {
+  mode = 'free'; puzzle = null;
+  state = newState(); hist = []; sel = -1; selMoves = [];
+  refreshActions(); draw();
+  setStatus('你执金棋（下方）先行 · 支持连续跳跃');
+}
+
+/* ================= 争先残局生成 =================
+   双方推进中段各留 4-6 子，玩家保持 1-4 手领先（随关卡收紧）→ 验证可赢 */
+async function genPuzzle(level) {
+  const rnd = C.rng((C.rand() * 1e9) >>> 0);
+  for (let t = 0; t < 60; t++) {
+    await C.sleep(0);
+    const st = buildRace(level, rnd);
+    if (!st) continue;
+    const [dp, da] = distSum(st);   // 玩家先行
+    const want = Math.max(1, 4 - Math.floor(level / 2));
+    if (da - dp >= want && da - dp <= want + 4 && dp <= 5 * st.pcs.filter(p => p.side === 0).length) {
+      const sol = extractSolution(st);
+      if (sol && sol.length) return { level, st, lead: da - dp, solution: sol, unique: false };
+    }
+  }
+  return null;
+}
+
+function buildRace(level, rnd) {
+  const want = Math.max(1, 3 - Math.floor(level / 3));
+  const n = 4 + Math.min(2, level >> 1);
+  for (let att = 0; att < 20; att++) {
+    const st = { pcs: [], turn: 0 };
+    const used = new Set();
+    const placeSide = (side, dmin, dmax) => {
+      for (let g2 = 0; g2 < 300; g2++) {
+        const q = Math.floor(rnd() * 15) - 7, r = Math.floor(rnd() * 15) - 7;
+        if (!inBoard(q, r) || used.has(key(q, r))) continue;
+        const cell = CELLS.get(key(q, r));
+        if (cell.camp !== 0) continue;                       // 不放入任一营地
+        const apex = side === 0 ? TOP_APEX : BOT_APEX;
+        const d = hexDist(q, r, apex[0], apex[1]);
+        if (d < dmin || d > dmax) continue;
+        used.add(key(q, r));
+        st.pcs.push({ q, r, side });
+        return true;
+      }
+      return false;
+    };
+    let ok = true;
+    for (let i = 0; i < n; i++) if (!placeSide(0, 3, 8)) ok = false;
+    for (let i = 0; i < n; i++) if (!placeSide(1, 3, 8)) ok = false;
+    if (!ok) continue;
+    /* 微调 AI 子距离，使总领先落入目标区间 */
+    for (let k = 0; k < 60; k++) {
+      const [dp, da] = distSum(st);
+      const lead = da - dp;
+      if (lead >= want && lead <= want + 6) return st;
+      const target = lead < want ? 1 : -1;
+      let changed = false;
+      for (const p of st.pcs) {
+        if (p.side !== 1) continue;
+        const apex = BOT_APEX;
+        const d = hexDist(p.q, p.r, apex[0], apex[1]);
+        for (const [nq, nr] of nbrs(p.q, p.r)) {
+          const k2 = key(nq, nr);
+          const c2 = CELLS.get(k2);
+          if (!c2 || used.has(k2) || c2.camp !== 0) continue;
+          const d2 = hexDist(nq, nr, apex[0], apex[1]);
+          if ((target > 0 && d2 === d + 1) || (target < 0 && d2 === d - 1)) {
+            used.delete(key(p.q, p.r));
+            used.add(k2);
+            p.q = nq; p.r = nr;
+            changed = true;
+            break;
+          }
+        }
+        if (changed) break;
+      }
+      if (!changed) break;
+    }
+  }
+  return null;
+}
+
+function extractSolution(st) {
+  const s = { pcs: st.pcs.map(p => ({ q: p.q, r: p.r, side: p.side })), turn: 0 };
+  const seq = [];
+  /* 禁忌：禁止立刻把刚移动的子移回原位（防震荡） */
+  const tabu = { 0: null, 1: null };
+  for (let i = 0; i < 80 && !won(s, 0); i++) {
+    for (const side of [0, 1]) {
+      if (won(s, 0)) break;
+      const ms = genMoves(s);
+      if (!ms.length) break;
+      let best = null;
+      for (const m of ms) {
+        const t = tabu[side];
+        if (t && m.i === t.i && m.tq === t.fq && m.tr === t.fr) continue;   // 禁忌回退
+        const d0 = pieceDist({ q: m.fq, r: m.fr }, side, s);
+        const d1 = pieceDist({ q: m.tq, r: m.tr }, side, s);
+        const sc = (d0 - d1) + d0 * 0.55;      // 后排优先，防堵营
+        if (!best || sc > best.g) best = { m, g: sc };
+      }
+      if (!best) break;                        // 全被禁忌（罕见）
+      tabu[side] = { i: best.m.i, fq: best.m.fq, fr: best.m.fr };
+      seq.push(best.m);
+      applyMv(s, best.m);
+    }
+  }
+  return won(s, 0) ? seq : null;   /* 必须真正到达才作为正解 */
+}
+
+async function startPuzzle(level) {
+  mode = 'puzzle'; puzzle = null;
+  refreshActions();
+  setStatus('<span class="thinking">争先残局生成中<div class="dots"></div></span>');
+  const pz = await genPuzzle(level);
+  if (!pz) { C.toast('生成超时，请重试'); newGame(); return; }
+  puzzle = pz;
+  state = { pcs: pz.st.pcs.map(p => ({ q: p.q, r: p.r, side: p.side })), turn: 0 };
+  hist = []; sel = -1; selMoves = [];
+  refreshActions(); draw();
+  setStatus(`第 ${level} 关 · 你先行，领先 ${pz.lead} 手 · 抢先全部进营即胜`);
+  C.sfx.good();
+}
+
+function showSolution() {
+  if (!puzzle || !puzzle.solution || !puzzle.solution.length) { C.toast('暂无正解数据'); return; }
+  state = { pcs: puzzle.st.pcs.map(p => ({ q: p.q, r: p.r, side: p.side })), turn: 0 };
+  hist = [];
+  let i = 0;
+  const step = () => {
+    if (i >= puzzle.solution.length) { setStatus('正解演示完毕'); C.sfx.win(); return; }
+    const m = puzzle.solution[i++];
+    applyMv(state, m); hist.push(m);
+    draw(); C.sfx.place();
+    setTimeout(step, 520);
+  };
+  step();
+}
+
+function showRules() {
+  C.modal({ title: '跳棋 · 规则与玩法', html: `
+  <h3>规则</h3><p>六角星棋盘 121 点，双方各 10 子。每回合走一子：<b>移动一步</b>到相邻空点，或<b>跳跃</b>——跳过任意相邻棋子（不论敌我）落到其正后方空点，且可以<b>连续跳</b>。先把全部棋子移入对面营地者胜。</p>
+  <h3>AI</h3><p>α-β 迭代加深 + 推进量排序，四档棋力。思考时显示深度与耗时。</p>
+  <h3>争先残局</h3><p>双方推进中段的残局，你保持有限领先且先行——每一步都必须保持效率，一旦到达步数被 AI 追平即判负。关卡越高领先越小、子数越多。</p>` });
+}
+
+layout();
+newGame();
+</script>
+</body>
+</html>

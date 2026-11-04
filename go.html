@@ -1,0 +1,803 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#0a2a25">
+<title>围棋 · AI对弈 + 死活残局</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230f4038'/%3E%3Ccircle cx='24' cy='32' r='11' fill='%23111'/%3E%3Ccircle cx='42' cy='32' r='11' fill='%23f4efe2'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="assets/style.css">
+<style>
+#boardBox { position: relative; line-height: 0; }
+.mode-chip { font-size: 12px; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--line); color: var(--ink-2); }
+.mode-chip.on { color: #241a08; background: linear-gradient(180deg, var(--gold-2), var(--gold)); border-color: transparent; font-weight: 700; }
+</style>
+</head>
+<body>
+<script src="assets/common.js"></script>
+<script>
+'use strict';
+/* ================= 围棋规则核心 =================
+   bd: Uint8Array(N*N)，0空 1黑 2白。支持气/提子/劫(简单劫) */
+let N = 9;
+const EMPTY = 0, BLACK = 1, WHITE = 2;
+const opp = c => 3 - c;
+
+function neighbors(p, n) {
+  n = n || N;
+  const x = p % n, y = (p / n) | 0, out = [];
+  if (x > 0) out.push(p - 1);
+  if (x < n - 1) out.push(p + 1);
+  if (y > 0) out.push(p - n);
+  if (y < n - 1) out.push(p + n);
+  return out;
+}
+
+/* 棋块与气：flood fill */
+function groupInfo(bd, p, n) {
+  n = n || N;
+  const color = bd[p];
+  const stones = [p], seen = new Set([p]), libs = new Set();
+  for (let i = 0; i < stones.length; i++) {
+    for (const q of neighbors(stones[i], n)) {
+      if (bd[q] === EMPTY) libs.add(q);
+      else if (bd[q] === color && !seen.has(q)) { seen.add(q); stones.push(q); }
+    }
+  }
+  return { stones, libs: [...libs], color };
+}
+
+/* 落子尝试：成功返回 {captured:[..]}，失败返回 null（占用/自杀/劫） */
+function tryMove(bd, p, color, koPt, n) {
+  n = n || N;
+  if (p < 0 || p >= n * n || bd[p] !== EMPTY) return null;
+  bd[p] = color;
+  let captured = [];
+  for (const q of neighbors(p, n)) {
+    if (bd[q] === opp(color)) {
+      const g = groupInfo(bd, q, n);
+      if (g.libs.length === 0) {
+        for (const s of g.stones) bd[s] = EMPTY;
+        captured.push(...g.stones);
+      }
+    }
+  }
+  const own = groupInfo(bd, p, n);
+  if (own.libs.length === 0) {           // 自杀
+    bd[p] = EMPTY;
+    for (const s of captured) bd[s] = opp(color);
+    return null;
+  }
+  let newKo = -1;
+  if (captured.length === 1 && own.stones.length === 1 && own.libs.length === 1) newKo = captured[0];
+  if (koPt !== undefined && koPt >= 0 && p === koPt) {   // 劫争：禁止立即回提
+    bd[p] = EMPTY;
+    for (const s of captured) bd[s] = opp(color);
+    return null;
+  }
+  return { captured, newKo };
+}
+
+/* ================= 全局 AI：影响力 + 战术 ================= */
+function influence(bd, n) {
+  n = n || N;
+  const inf = new Float32Array(n * n);
+  const R = 4, W = [0, 5, 2.2, 0.9, 0.35];
+  for (let p = 0; p < n * n; p++) {
+    if (!bd[p]) continue;
+    const sg = bd[p] === BLACK ? 1 : -1;
+    const x = p % n, y = (p / n) | 0;
+    for (let dy = -R; dy <= R; dy++) for (let dx = -R; dx <= R; dx++) {
+      const nx = x + dx, ny = y + dy;
+      if (nx < 0 || nx >= n || ny < 0 || ny >= n) continue;
+      const d = Math.abs(dx) + Math.abs(dy);
+      if (d > R) continue;
+      inf[ny * n + nx] += sg * W[d];
+    }
+  }
+  return inf;
+}
+
+/* 点位战术分（黑视角可换算） */
+function tactical(bd, p, color, n) {
+  n = n || N;
+  const bd2 = bd.slice();
+  const r = tryMove(bd2, p, color, -1, n);
+  if (!r) return null;
+  let sc = r.captured.length * 520;
+  const own = groupInfo(bd2, p, n);
+  sc += Math.min(own.libs.length, 4) * 12;
+  for (const q of neighbors(p, n)) {
+    if (bd2[q] === opp(color)) {
+      const g = groupInfo(bd2, q, n);
+      if (g.libs.length === 1) sc += 420;          // 送吃终局
+      else if (g.libs.length === 2) sc += 130;     // 打吃/紧气
+    } else if (bd2[q] === color) {
+      const g = groupInfo(bd2, q, n);
+      if (g.libs.length === 1) sc += 380;          // 连接救活单气块
+      else if (g.libs.length === 2) sc += 90;
+    }
+  }
+  return sc;
+}
+
+/* —— KataGo 风格增强组件 —— */
+
+/* 自送吃惩罚：落子后己块仅 1-2 气且未提子（扑/倒扑除外） */
+function selfAtariPenalty(bd, p, color, n) {
+  n = n || N;
+  const bd2 = bd.slice();
+  const r = tryMove(bd2, p, color, -1, n);
+  if (!r) return 0;
+  if (r.captured.length) return 0;                 // 提子不算送吃（含扑）
+  const g = groupInfo(bd2, p, n);
+  if (g.libs.length === 1) {
+    /* 单气但若提不掉对方且对方下一步提我 → 严重；若这手是"倒扑"形（提子路径）已排除 */
+    return -3000;
+  }
+  return g.libs.length === 2 ? -220 : 0;
+}
+
+/* 征子读取：target 块（1 气）能否被攻击方一路叫吃提净 */
+function ladderWorks(bd, target, n) {
+  n = n || N;
+  const color2 = bd[target];
+  if (!color2) return false;
+  function chase(b) {
+    const g = groupInfo(b, target, n);
+    if (g.libs.length === 0) return true;          // 已无气（会被提）
+    if (g.libs.length >= 2) return false;          // 长出
+    const lib = g.libs[0];
+    const b2 = b.slice();
+    const r = tryMove(b2, lib, 3 - color2, -1, n);
+    if (!r) return false;                          // 攻击方不能下（罕见）
+    if (b2[target] !== color2) return true;        // 直接提
+    return chase(b2);
+  }
+  const g0 = groupInfo(bd, target, n);
+  if (g0.libs.length !== 1) return false;
+  /* 攻击方先紧最后一气 */
+  const b1 = bd.slice();
+  const r1 = tryMove(b1, g0.libs[0], 3 - color2, -1, n);
+  if (!r1) return false;
+  if (b1[target] !== color2) return true;
+  return chase(b1);
+}
+
+/* 策略先验（KataGo policy 思想的规则化实现）：占角/挂角/三三/拆边/忌一路 */
+function policyPrior(bd, p, color, n) {
+  n = n || N;
+  const x = p % n, y = (p / n) | 0;
+  let v = 0;
+  let stones = 0;
+  for (let i = 0; i < n * n; i++) if (bd[i]) stones++;
+  const early = stones < n * n * 0.35;
+  const line = Math.min(x, y, n - 1 - x, n - 1 - y);   // 路数（0=一线）
+  if (early) {
+    if (line === 0) v -= 90;                          // 一线早棋大减分
+    else if (line === 1) v -= 30;
+    else if (line === 2) v += 26;                     // 三线/四线
+    else if (line === 3) v += 26;
+    /* 空角星位/小目 */
+    const corners = [[2, 2], [n - 3, 2], [2, n - 3], [n - 3, n - 3], [3, 3], [n - 4, 3], [3, n - 4], [n - 4, n - 4]];
+    const cornerZone = (x <= 3 || x >= n - 4) && (y <= 3 || y >= n - 4);
+    if (cornerZone) {
+      let enemyNear = false, ownNear = false;
+      for (let dy = -3; dy <= 3; dy++) for (let dx = -3; dx <= 3; dx++) {
+        const nx = x + dx, ny = y + dy;
+        if (nx < 0 || nx >= n || ny < 0 || ny >= n) continue;
+        if (bd[ny * n + nx] === opp(color)) enemyNear = true;
+        if (bd[ny * n + nx] === color) ownNear = true;
+      }
+      if (!ownNear) v += 70;                          // 空角大场
+      if (enemyNear && !ownNear) v += 30;             // 挂角/侵入
+      for (const [cx, cy] of corners) {
+        if (Math.abs(cx - x) <= 1 && Math.abs(cy - y) <= 1) v += 18;
+      }
+    }
+  }
+  /* 沿边拆二/拆三：同线己方子间隔 2-3 空 */
+  if (line >= 1 && line <= 2) {
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      for (const d of [2, 3]) {
+        const nx = x + dx * d, ny = y + dy * d;
+        if (nx < 0 || nx >= n || ny < 0 || ny >= n) continue;
+        if (bd[ny * n + nx] === color && Math.min(nx, ny, n - 1 - nx, n - 1 - ny) === line) { v += 24; break; }
+      }
+    }
+  }
+  return v;
+}
+
+/* 深入对方厚势的入侵惩罚（晚期加重，早期三三保留） */
+function invasionPenalty(bd, p, color, inf, sg, n) {
+  n = n || N;
+  let stones = 0;
+  for (let i = 0; i < n * n; i++) if (bd[i]) stones++;
+  const late = stones > n * n * 0.5;
+  const deep = -inf[p] * sg;                          // 正=敌方势力深厚
+  if (deep > 22) return late ? deep * 26 : deep * 6;
+  return 0;
+}
+
+function genCandidates(bd, color, n, cap) {
+  n = n || N;
+  const cands = [];
+  const inf = influence(bd, n);
+  const sg = color === BLACK ? 1 : -1;
+  for (let p = 0; p < n * n; p++) {
+    if (bd[p] !== EMPTY) continue;
+    let near = false;
+    const x = p % n, y = (p / n) | 0;
+    for (let dy = -3; dy <= 3 && !near; dy++) for (let dx = -3; dx <= 3; dx++) {
+      const nx = x + dx, ny = y + dy;
+      if (nx < 0 || nx >= n || ny < 0 || ny >= n) continue;
+      if (bd[ny * n + nx]) { near = true; break; }
+    }
+    const t = tactical(bd, p, color, n);
+    if (t === null) continue;
+    /* 避免填自己的真眼（邻点全己方且斜角安全简化） */
+    let ownEye = true, cnt = 0;
+    for (const q of neighbors(p, n)) { cnt++; if (bd[q] !== color && bd[q] !== EMPTY) ownEye = false; if (bd[q] === EMPTY) ownEye = false; }
+    if (ownEye && cnt === 4) continue;
+    const pos = (x >= 2 && x <= n - 3 ? 8 : 0) + (y >= 2 && y <= n - 3 ? 8 : 0);
+    /* 填自家厚势空的反价值 */
+    const ownDeep = Math.max(0, inf[p] * sg - 20) * 22;
+    let v = t + inf[p] * sg * 9 + pos + policyPrior(bd, p, color, n)
+          + selfAtariPenalty(bd, p, color, n)
+          + invasionPenalty(bd, p, color, inf, sg, n)
+          - ownDeep;
+    /* 对敌块叫吃时：征子可杀加成 */
+    const bd2 = bd.slice();
+    const rr = tryMove(bd2, p, color, -1, n);
+    if (rr) {
+      for (const q of neighbors(p, n)) {
+        if (bd2[q] === opp(color)) {
+          const g = groupInfo(bd2, q, n);
+          if (g.libs.length === 1 && ladderWorks(bd2, q, n)) v += 500;   // 征子必得
+        }
+      }
+    }
+    cands.push({ p, v });
+  }
+  cands.sort((a, b) => b.v - a.v);
+  return cands.slice(0, cap || 14);
+}
+
+const LEVELS = {
+  easy:   { label: '入门', cap: 8, noise: 260, timeMs: 80 },
+  normal: { label: '中级', cap: 12, noise: 90, timeMs: 180 },
+  hard:   { label: '高级', cap: 16, noise: 0, timeMs: 320, deep: 4 },
+  master: { label: '高手', cap: 20, noise: 0, timeMs: 550, deep: 6 }
+};
+
+function aiMove(bd, color, koPt, lvKey, n) {
+  n = n || N;
+  const lv = LEVELS[lvKey];
+  const cands = genCandidates(bd, color, n, lv.cap);
+  if (!cands.length) {
+    let any = false;
+    for (let i = 0; i < n * n; i++) if (bd[i]) { any = true; break; }
+    if (!any) return { p: (n >> 1) * n + (n >> 1) };   /* 空盘占天元/星位 */
+    return { pass: true };
+  }
+  let best = cands[0];
+  if (best.v < 14) return { pass: true };       // 无有价值大点 → 虚着
+  /* 2 层验证：对前 K 名候选，模拟对手最强回应后重估（hard/master） */
+  if (lv.deep) {
+    const K = Math.min(lv.deep, cands.length);
+    for (let i = 0; i < K; i++) {
+      const c = cands[i];
+      const bd2 = bd.slice();
+      const r = tryMove(bd2, c.p, color, koPt, n);
+      if (!r) { c.v -= 1e4; continue; }
+      const replies = genCandidates(bd2, opp(color), n, 8);
+      const worst = replies.length ? replies[0].v : 0;
+      c.v2 = c.v - worst * 0.55;
+      if (r.captured.length) c.v2 += r.captured.length * 120;   // 提子净得
+    }
+    cands.sort((a, b) => (b.v2 !== undefined ? b.v2 : b.v - 1e4) - (a.v2 !== undefined ? a.v2 : a.v - 1e4));
+    best = cands[0];
+  }
+  if (lv.noise) {
+    const top = cands.filter(c => c.v > best.v - lv.noise);
+    best = top[Math.floor(C.rand() * top.length)];
+  }
+  return { p: best.p };
+}
+
+/* 数子（中国规则近似：子 + 独占空 + 影响力死子判定）
+   死棋：整块的平均影响势力强烈偏向对方 → 视为死子，其格子与独占空归对方 */
+function scoreBoard(bd, n) {
+  n = n || N;
+  const inf = influence(bd, n);
+  const dead = new Uint8Array(n * n);
+  /* 逐块死活判定 */
+  const gseen = new Uint8Array(n * n);
+  for (let p0 = 0; p0 < n * n; p0++) {
+    if (!bd[p0] || gseen[p0]) continue;
+    const g = groupInfo(bd, p0, n);
+    let sum = 0;
+    for (const s of g.stones) { gseen[s] = 1; sum += inf[s]; }
+    const avg = sum / g.stones.length;
+    const sg = bd[p0] === BLACK ? 1 : -1;
+    /* 己方子的位置被对方强势力覆盖 → 死棋（阈值经 9 路对弈标定） */
+    if (avg * sg < -8.5) for (const s of g.stones) dead[s] = 1;
+  }
+  const seen = new Uint8Array(n * n);
+  let black = 0, white = 0;
+  const bd2 = new Uint8Array(bd);                  // 死子移除后的等效盘面
+  for (let p = 0; p < n * n; p++) if (dead[p]) bd2[p] = EMPTY;
+  for (let p = 0; p < n * n; p++) {
+    if (dead[p]) continue;                          // 死子格由空点归属决定
+    if (bd2[p] === BLACK) black++;
+    else if (bd2[p] === WHITE) white++;
+    else if (!seen[p]) {
+      const region = [p]; seen[p] = 1;
+      let touchB = false, touchW = false;
+      for (let i = 0; i < region.length; i++) {
+        for (const q of neighbors(region[i], n)) {
+          if (bd2[q] === BLACK) touchB = true;
+          else if (bd2[q] === WHITE) touchW = true;
+          else if (!seen[q]) { seen[q] = 1; region.push(q); }
+        }
+      }
+      if (touchB && !touchW) black += region.length;
+      else if (touchW && !touchB) white += region.length;
+    }
+  }
+  return { black, white, dead: [...dead].filter(v => v).length };
+}
+
+/* ================= 死活/吃子残局（tsumego）=================
+   局部 α-β minimax：黑目标是提掉目标白块，白目标是出逃（气≥4）
+   候选仅取"目标块邻域 + 气位邻域"相关点，含 pass 兜底 */
+let TS_NODES = 0;
+function tsumegoSearch(bd, region, targetPt, turn, koPt, depth, n, deadline, alphaIn, betaIn) {
+  const t0 = targetPt;
+  if (bd[t0] !== WHITE) return { score: 1000000 - (24 - depth) };    // 白块被提：黑胜
+  const g = groupInfo(bd, t0, n);
+  if (g.libs.length >= 4) return { score: -1000000 + (24 - depth) }; // 白出头：黑负
+  if (depth <= 0) return { score: g.libs.length >= 3 ? -80000 : (3 - g.libs.length) * 20000 - 1000 };
+  TS_NODES++;
+  if ((TS_NODES & 127) === 0 && C.now() > deadline) throw { abort: true };
+  let alpha = alphaIn === undefined ? -Infinity : alphaIn;
+  let beta = betaIn === undefined ? Infinity : betaIn;
+  /* 相关点：目标块邻域 + 气位及其邻域 */
+  const cand = new Set();
+  for (const s of g.stones) for (const q of neighbors(s, n)) cand.add(q);
+  for (const l of g.libs) { cand.add(l); for (const q of neighbors(l, n)) cand.add(q); }
+  const cands = [...cand].filter(p => bd[p] === EMPTY && region.includes(p));
+  cands.sort((a, b) => (g.libs.includes(b) ? 1 : 0) - (g.libs.includes(a) ? 1 : 0));  // 紧气点优先
+  const maximizing = turn === BLACK;
+  let bestScore = maximizing ? -Infinity : Infinity, bestMove = null;
+  for (const p of [...cands, -1]) {
+    const bd2 = bd.slice();
+    let nko = -1;
+    if (p >= 0) {
+      const r = tryMove(bd2, p, turn, koPt, n);
+      if (!r) continue;
+      nko = r.newKo >= 0 ? r.newKo : -1;
+    }
+    const sub = tsumegoSearch(bd2, region, targetPt, opp(turn), nko, depth - 1, n, deadline, alpha, beta);
+    if (maximizing) {
+      if (sub.score > bestScore) { bestScore = sub.score; bestMove = p; }
+      if (bestScore > alpha) alpha = bestScore;
+    } else {
+      if (sub.score < bestScore) { bestScore = sub.score; bestMove = p; }
+      if (bestScore < beta) beta = bestScore;
+    }
+    if (alpha >= beta) break;
+  }
+  if (bestScore === -Infinity || bestScore === Infinity) {
+    /* 所有候选非法（罕见）→ 视作停着 */
+    const sub = tsumegoSearch(bd.slice(), region, targetPt, opp(turn), -1, depth - 1, n, deadline, alpha, beta);
+    return { score: sub.score, move: -1 };
+  }
+  return { score: bestScore, move: bestMove };
+}
+
+/* ================= UI ================= */
+const shell = C.shell({ title: '围棋 · 9路', barActions: [
+  { label: '🔊', onClick: e => { const m = C.sfx.toggle(); e.target.textContent = m ? '🔇' : '🔊'; } },
+  { label: '规则', onClick: showRules }
+]});
+let bd = new Uint8Array(81);
+let koPt = -1, moveCount = 0, passCount = 0;
+let humanColor = BLACK, mode = 'free', busy = false, gameOver = false;
+let puzzle = null;
+let diffKey = C.store.get('go.diff', 'hard');
+let boardPx = 340, CELL = 36, PAD = 20;
+let territory = null, lastMove = -1;
+
+const boardBox = C.h('div', { id: 'boardBox' });
+const canvas = C.h('canvas', { class: 'board' });
+boardBox.appendChild(canvas);
+shell.main.appendChild(boardBox);
+
+function layout() {
+  boardPx = Math.max(260, Math.min(window.innerWidth - 24, window.innerHeight - 220, 460));
+  PAD = boardPx / (N + 1);
+  CELL = (boardPx - PAD * 2) / (N - 1);
+  const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+  canvas.width = boardPx * dpr; canvas.height = boardPx * dpr;
+  canvas.style.width = canvas.style.height = boardPx + 'px';
+  canvas.getContext('2d').setTransform(dpr, 0, 0, dpr, 0, 0);
+  draw();
+}
+window.addEventListener('resize', layout);
+const px = x => PAD + x * CELL, py = y => PAD + y * CELL;
+
+function draw() {
+  const ctx = canvas.getContext('2d');
+  const g = ctx.createLinearGradient(0, 0, boardPx, boardPx);
+  g.addColorStop(0, '#e3b96d'); g.addColorStop(.5, '#d8ab58'); g.addColorStop(1, '#c89848');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, boardPx, boardPx);
+  ctx.strokeStyle = 'rgba(60,36,10,.8)'; ctx.lineWidth = 1;
+  for (let i = 0; i < N; i++) {
+    ctx.beginPath(); ctx.moveTo(px(0), py(i)); ctx.lineTo(px(N - 1), py(i)); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(px(i), py(0)); ctx.lineTo(px(i), py(N - 1)); ctx.stroke();
+  }
+  /* 星位 */
+  const stars = N === 9 ? [[2, 2], [6, 2], [4, 4], [2, 6], [6, 6]] : [[3, 3], [9, 3], [3, 9], [9, 9]];
+  ctx.fillStyle = 'rgba(60,36,10,.85)';
+  for (const [sx, sy] of stars) { ctx.beginPath(); ctx.arc(px(sx), py(sy), CELL * .09 + 1, 0, 7); ctx.fill(); }
+  /* 领地标记（数子后） */
+  if (territory) {
+    for (let p = 0; p < N * N; p++) {
+      if (!territory[p]) continue;
+      const x = px(p % N), y = py((p / N) | 0);
+      ctx.fillStyle = territory[p] === BLACK ? 'rgba(0,0,0,.55)' : 'rgba(255,255,255,.7)';
+      ctx.beginPath(); ctx.arc(x, y, CELL * .12, 0, 7); ctx.fill();
+    }
+  }
+  /* 棋子 */
+  const R = CELL * .47;
+  for (let p = 0; p < N * N; p++) {
+    if (!bd[p]) continue;
+    const x = px(p % N), y = py((p / N) | 0);
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,.4)'; ctx.shadowBlur = CELL * .14; ctx.shadowOffsetY = CELL * .06;
+    const gg = ctx.createRadialGradient(x - R * .35, y - R * .38, R * .1, x, y, R);
+    if (bd[p] === BLACK) { gg.addColorStop(0, '#666'); gg.addColorStop(.35, '#1d1d1d'); gg.addColorStop(1, '#000'); }
+    else { gg.addColorStop(0, '#fff'); gg.addColorStop(.6, '#f1ecdd'); gg.addColorStop(1, '#c9c2ad'); }
+    ctx.fillStyle = gg;
+    ctx.beginPath(); ctx.arc(x, y, R, 0, 7); ctx.fill();
+    ctx.restore();
+  }
+  /* 最后一手 */
+  if (lastMove >= 0 && bd[lastMove]) {
+    const x = px(lastMove % N), y = py((lastMove / N) | 0);
+    ctx.strokeStyle = bd[lastMove] === BLACK ? '#ff5d5d' : '#b52525';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath(); ctx.arc(x, y, R * .42, 0, 7); ctx.stroke();
+  }
+  /* 残局目标块高亮 */
+  if (mode === 'puzzle' && puzzle && bd[puzzle.gTarget] === WHITE) {
+    ctx.strokeStyle = 'rgba(229,72,77,.9)'; ctx.lineWidth = 2.6;
+    const g = groupInfo(bd, puzzle.gTarget);
+    for (const s of g.stones) {
+      const x = px(s % N), y = py((s / N) | 0);
+      ctx.beginPath(); ctx.arc(x, y, R * 1.02, 0, 7); ctx.stroke();
+    }
+  }
+}
+
+canvas.addEventListener('pointerdown', e => {
+  if (busy || gameOver) return;
+  if (mode === 'free' && moveCount % 2 === (humanColor === BLACK ? 1 : 0)) return;
+  const pos = C.evPos(e, canvas);
+  const gx = Math.round((pos.x - PAD) / CELL), gy = Math.round((pos.y - PAD) / CELL);
+  if (gx < 0 || gx >= N || gy < 0 || gy >= N) return;
+  const p = gy * N + gx;
+  if (mode === 'puzzle') return puzzlePlay(p);
+  if (bd[p] !== EMPTY) return;
+  const r = tryMove(bd, p, humanColor, koPt);
+  if (!r) { C.toast('这里不能落子（自杀或劫争）'); C.sfx.bad(); return; }
+  koPt = r.newKo; lastMove = p; moveCount++; passCount = 0;
+  r.captured.length ? C.sfx.capture() : C.sfx.place();
+  draw();
+  setStatus('AI 思考中…');
+  setTimeout(aiTurn, 120);
+});
+
+function setStatus(html) { shell.status.innerHTML = html; }
+
+function aiTurn() {
+  if (gameOver) return;
+  const color = opp(humanColor);
+  const mv = aiMove(bd, color, koPt, diffKey, N);
+  if (mv.pass) {
+    passCount++;
+    setStatus('AI 虚着（Pass）' + (passCount >= 2 ? ' · 双方停着，开始数子' : ' · 你可继续或停着'));
+    if (passCount >= 2) return endByScore();
+    return;
+  }
+  const r = tryMove(bd, mv.p, color, koPt);
+  if (!r) { passCount++; if (passCount >= 2) return endByScore(); return; }
+  koPt = r.newKo; lastMove = mv.p; moveCount++; passCount = 0;
+  r.captured.length ? C.sfx.capture() : C.sfx.place();
+  draw();
+  setStatus('轮到你落子');
+}
+
+function humanPass() {
+  if (busy || gameOver || mode === 'puzzle') return;
+  passCount++; moveCount++;
+  if (passCount >= 2) return endByScore();
+  setStatus('你停着 · AI 思考中…');
+  setTimeout(aiTurn, 120);
+}
+
+function endByScore() {
+  gameOver = true;
+  const sc = scoreBoard(bd, N);
+  const komi = N === 9 ? 5.5 : 6.5;
+  const bTotal = sc.black, wTotal = sc.white + komi;
+  /* 领地可视化 */
+  territory = new Uint8Array(N * N);
+  const seen = new Uint8Array(N * N);
+  for (let p = 0; p < N * N; p++) {
+    if (bd[p]) { territory[p] = bd[p]; continue; }
+    if (seen[p]) continue;
+    const region = [p]; seen[p] = 1;
+    let tB = false, tW = false;
+    for (let i = 0; i < region.length; i++) for (const q of neighbors(region[i])) {
+      if (bd[q] === BLACK) tB = true; else if (bd[q] === WHITE) tW = true;
+      else if (!seen[q]) { seen[q] = 1; region.push(q); }
+    }
+    if (tB && !tW) for (const q of region) territory[q] = BLACK;
+    else if (tW && !tB) for (const q of region) territory[q] = WHITE;
+  }
+  draw();
+  const humanWin = humanColor === BLACK ? bTotal > wTotal : wTotal > bTotal;
+  C.result({
+    win: humanWin,
+    title: humanWin ? '🎉 目数胜' : '💀 目数负',
+    detail: `<p style="text-align:center">黑 ${sc.black} 子 · 白 ${sc.white} + 贴${komi} = ${wTotal}<br>${bTotal > wTotal ? '黑胜' : '白胜'} ${Math.abs(bTotal - wTotal).toFixed(1)} 目</p>`,
+    again: newGame
+  });
+  setStatus(`终局：黑 ${bTotal} : 白 ${wTotal}`);
+}
+
+function newGame(n) {
+  if (n) { N = n; shell.appbar.querySelector('h1').textContent = `围棋 · ${N}路`; }
+  bd = new Uint8Array(N * N);
+  koPt = -1; moveCount = 0; passCount = 0; gameOver = false; territory = null; lastMove = -1;
+  mode = 'free'; puzzle = null;
+  refreshActions(); layout();
+  setStatus(`你执${humanColor === BLACK ? '黑' : '白'}先行 · 提子/劫争规则完整`);
+}
+
+/* ================= 死活残局生成 =================
+   构造局部白块（1-3 气）→ tsumego 验证黑先可提且唯一 → 出题 */
+async function genPuzzle(level) {
+  const t0 = C.now();
+  let best = null;
+  for (let t = 0; t < 30 && C.now() - t0 < 14000; t++) {
+    await C.sleep(0);
+    const pz = buildTsumego(level);
+    if (!pz) continue;
+    if (pz.unique) return pz;
+    if (!best) best = pz;
+  }
+  return best;
+}
+
+function buildTsumego(level) {
+  const rnd = C.rng((C.rand() * 1e9) >>> 0);
+  const RN = 5 + (level >= 3 ? 1 : 0) + (level >= 5 ? 1 : 0);   // 区域 5×5 ~ 7×7
+  const nb = RN;   // 局部坐标系，靠角布置
+  const lbd = new Uint8Array(RN * RN);
+  const region = [];
+  for (let i = 0; i < RN * RN; i++) region.push(i);
+  /* 白块：从中心偏角点生长 */
+  const seedX = 1 + Math.floor(rnd() * (RN - 2)), seedY = 1 + Math.floor(rnd() * (RN - 2));
+  const size = 2 + Math.floor(rnd() * 2) + (level >= 4 ? 1 : 0);
+  const stones = [seedY * RN + seedX];
+  lbd[stones[0]] = WHITE;
+  let guard = 0;
+  while (stones.length < size && guard++ < 40) {
+    const s = stones[Math.floor(rnd() * stones.length)];
+    const nb2 = neighbors(s, RN);
+    const q = nb2[Math.floor(rnd() * nb2.length)];
+    if (lbd[q] === EMPTY) { lbd[q] = WHITE; stones.push(q); }
+  }
+  /* 黑紧气子：随机放在白块邻域，直到白块气 ≤ 2 */
+  guard = 0;
+  while (guard++ < 60) {
+    const g = groupInfo(lbd, stones[0], RN);
+    if (g.libs.length <= 1 + Math.min(level, 2)) break;
+    const s = stones[Math.floor(rnd() * stones.length)];
+    const nb2 = neighbors(s, RN);
+    const q = nb2[Math.floor(rnd() * nb2.length)];
+    if (lbd[q] === EMPTY) lbd[q] = BLACK;
+  }
+  const targetPt = stones[0];
+  const g0 = groupInfo(lbd, stones[0], RN);
+  if (g0.libs.length < 1 || g0.libs.length > 4) return null;
+  /* 验证：黑先能否提白；统计根节点好手数量（唯一性） */
+  const deadline = C.now() + 1200;
+  let res;
+  try {
+    res = tsumegoSearch(lbd, region, targetPt, BLACK, -1, 8 + Math.min(level * 2, 8), RN, deadline);
+  } catch (e) { return null; }
+  if (!res || res.score < 900000) return null;
+  /* 唯一性：逐点试黑第一手 */
+  let good = 0, goodMove = -1;
+  for (const p of region) {
+    if (lbd[p] !== EMPTY) continue;
+    const bd2 = lbd.slice();
+    const r = tryMove(bd2, p, BLACK, -1, RN);
+    if (!r) continue;
+    if (bd2[stones[0]] !== WHITE) { good++; goodMove = p; continue; }   // 一手提
+    const dl2 = C.now() + 500;
+    try {
+      const sub = tsumegoSearch(bd2, region, targetPt, WHITE, -1, 8, RN, dl2);
+      if (sub.score >= 900000) { good++; goodMove = p; }
+    } catch (e) {}
+  }
+  if (good === 0) return null;
+  /* 提取主线 */
+  const solution = [];
+  let done = false;
+  {
+    const s2 = lbd.slice();
+    let turn = BLACK, ko = -1;
+    for (let i = 0; i < 16; i++) {
+      const dl = C.now() + 1100;
+      let rr;
+      try { rr = tsumegoSearch(s2, region, targetPt, turn, ko, 12, RN, dl); } catch (e) { break; }
+      if (rr.move == null || rr.move < 0) break;
+      const rm = tryMove(s2, rr.move, turn, ko, RN);
+      if (!rm) break;
+      ko = rm.newKo >= 0 ? rm.newKo : -1;
+      solution.push(rr.move);
+      if (s2[stones[0]] !== WHITE) { done = true; break; }
+      turn = opp(turn);
+    }
+  }
+  if (!solution.length || !done) return null;   /* 主线必须以提掉白块收尾 */
+  return { lbd, RN, region: region.slice(), targetPt, unique: good === 1, solution, winPly: solution.length, level };
+}
+
+/* 残局交互：黑方在局部点下，验证一手是否保杀 */
+function puzzlePlay(p) {
+  if (!puzzle) return;
+  if (bd[p] !== EMPTY) return;
+  const r = tryMove(bd, p, BLACK, koPt);
+  if (!r) { C.toast('此处不可落子'); return; }
+  koPt = r.newKo; lastMove = p;
+  r.captured.length ? C.sfx.capture() : C.sfx.place();
+  draw();
+  /* 已提? */
+  const t0 = puzzle.gTarget;
+  if (bd[t0] !== WHITE) return puzzleWin();
+  /* 验证仍必杀 */
+  const deadline = C.now() + 900;
+  try {
+    const sub = tsumegoSearch(bd, puzzle.region, puzzle.gTarget, WHITE, koPt, 9, N, deadline);
+    if (sub.score < 900000) {
+      setStatus('<span class="lose">正解已失 · 白已可逃出</span>');
+      C.sfx.bad();
+      C.modal({ title: '⚠️ 吃子失败', html: '<p>这一手后白棋已能逃出（气数足够）。想一想：哪一手能同时紧气且不被反提？</p>', actions: [
+        { label: '再试一次', primary: true, onClick: () => startPuzzle(puzzle.level) },
+        { label: '看正解', onClick: () => showSolution() }
+      ]});
+      return;
+    }
+  } catch (e) { /* 超时按继续处理 */ }
+  /* 白方最强应对 */
+  const dl = C.now() + 900;
+  let wr;
+  try { wr = tsumegoSearch(bd, puzzle.region, puzzle.gTarget, WHITE, koPt, 9, N, dl); } catch (e) { wr = null; }
+  if (wr && wr.move != null && wr.move >= 0) {
+    setTimeout(() => {
+      const rm = tryMove(bd, wr.move, WHITE, koPt);
+      if (rm) {
+        koPt = rm.newKo; lastMove = wr.move;
+        rm.captured.length ? C.sfx.capture() : C.sfx.place();
+        draw();
+        if (bd[t0] !== WHITE) { /* 白自杀性应对 */ }
+      }
+      setStatus('✓ 紧凑！继续…');
+    }, 350);
+  } else {
+    setTimeout(() => {
+      const sub2 = tsumegoSearch(bd, puzzle.region, puzzle.gTarget, BLACK, koPt, 9, N, C.now() + 900);
+      if (sub2.move != null && sub2.move >= 0) {
+        const rm = tryMove(bd, sub2.move, BLACK, koPt);
+        if (rm) { koPt = rm.newKo; lastMove = sub2.move; rm.captured.length ? C.sfx.capture() : C.sfx.place(); draw(); }
+      }
+      if (bd[t0] !== WHITE) puzzleWin();
+    }, 350);
+  }
+}
+
+function puzzleWin() {
+  setStatus('<span class="win">吃子成功！</span>');
+  C.sfx.win();
+  C.store.set('go.pzLevel', puzzle.level);
+  C.result({ win: true, title: '🎉 死活题破解', detail: `<p>第 ${puzzle.level} 关 · ${puzzle.winPly} 手内提掉白棋。</p>`, again: () => startPuzzle(puzzle.level + 1), againLabel: '下一关' });
+}
+
+/* 局部坐标 → 全局坐标映射与题面装载 */
+function toGlobal(pz, lp) { return (((lp / pz.RN) | 0) + 1) * (pz.RN + 2) + ((lp % pz.RN) + 1); }
+function loadPuzzleBoard(pz) {
+  N = pz.RN + 2;
+  bd = new Uint8Array(N * N);
+  const region = [];
+  for (let lp = 0; lp < pz.RN * pz.RN; lp++) {
+    const gp = toGlobal(pz, lp);
+    bd[gp] = pz.lbd[lp];
+    region.push(gp);
+  }
+  pz.region = region;
+  pz.gTarget = toGlobal(pz, pz.targetPt);
+  koPt = -1; lastMove = -1; gameOver = false; territory = null;
+  shell.appbar.querySelector('h1').textContent = '围棋 · 死活残局';
+  layout();
+}
+async function startPuzzle(level) {
+  mode = 'puzzle'; puzzle = null;
+  refreshActions();
+  setStatus('<span class="thinking">死活题生成中<div class="dots"></div></span>（局部深算验证唯一解）');
+  const pz = await genPuzzle(level);
+  if (!pz) { C.toast('生成超时，请重试'); newGame(9); return; }
+  puzzle = pz;
+  loadPuzzleBoard(pz);
+  refreshActions();
+  setStatus(`第 ${level} 关 · 黑先，提掉红圈白块${pz.unique ? ' · 唯一解' : ''}`);
+  C.sfx.good();
+}
+
+function showSolution() {
+  if (!puzzle || !puzzle.solution || !puzzle.solution.length) { C.toast('暂无正解数据'); return; }
+  mode = 'puzzle';
+  loadPuzzleBoard(puzzle);
+  let i = 0;
+  const step = () => {
+    if (i >= puzzle.solution.length) { setStatus('正解演示完毕'); C.sfx.win(); return; }
+    const p = toGlobal(puzzle, puzzle.solution[i++]);
+    const r = tryMove(bd, p, i % 2 === 1 ? BLACK : WHITE, koPt);
+    if (r) { koPt = r.newKo >= 0 ? r.newKo : -1; lastMove = p; draw(); C.sfx.place(); }
+    setTimeout(step, 600);
+  };
+  step();
+}
+
+function refreshActions() {
+  shell.actions.textContent = '';
+  if (mode === 'free') {
+    shell.actions.appendChild(C.h('button', { class: 'btn primary', text: '新对局', onclick: () => newGame(N) }));
+    shell.actions.appendChild(C.h('button', { class: 'btn', text: '9/13路', onclick: () => newGame(N === 9 ? 13 : 9) }));
+    shell.actions.appendChild(C.h('button', { class: 'btn', text: '死活残局', onclick: () => startPuzzle(C.store.get('go.pzLevel', 1)) }));
+    shell.actions.appendChild(C.h('button', { class: 'btn ghost', text: '停着', onclick: humanPass }));
+  } else {
+    shell.actions.appendChild(C.h('button', { class: 'btn primary', text: '换一题', onclick: () => startPuzzle(puzzle.level) }));
+    shell.actions.appendChild(C.h('button', { class: 'btn', text: '下一关', onclick: () => startPuzzle(puzzle.level + 1) }));
+    shell.actions.appendChild(C.h('button', { class: 'btn', text: '正解', onclick: showSolution }));
+    shell.actions.appendChild(C.h('button', { class: 'btn ghost', text: '自由对局', onclick: () => newGame(9) }));
+  }
+  shell.actions.appendChild(C.h('button', { class: 'btn ghost', text: `难度·${LEVELS[diffKey].label}`, onclick: cycleDiff }));
+}
+function cycleDiff() {
+  const keys = Object.keys(LEVELS);
+  diffKey = keys[(keys.indexOf(diffKey) + 1) % keys.length];
+  C.store.set('go.diff', diffKey);
+  C.toast('AI 难度：' + LEVELS[diffKey].label);
+  refreshActions();
+}
+
+function showRules() {
+  C.modal({ title: '围棋 · 规则与玩法', html: `
+  <h3>规则</h3><p>9/13 路。气尽提子、自杀禁手、简单劫（禁止立即回提）。双方连续停着即数子，中国规则近似（子 + 独占空），9 路贴 5.5 目、13 路贴 6.5 目。</p>
+  <h3>AI</h3><p>影响力辐射评估 + 战术着法（提子/打吃/逃子/连接）+ 候选剪枝，四档棋力，响应 < 0.6 秒。</p>
+  <h3>死活残局</h3><p>程序生成局部吃子题（双叫吃、关门吃、征子、扑等结构），经局部 minimax <b>深度验证黑先可提且多数唯一解</b>。红圈标出目标白块，吃掉即胜；一手走错立即判负。</p>` });
+}
+
+layout();
+newGame(9);
+</script>
+</body>
+</html>

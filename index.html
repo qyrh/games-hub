@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#0a2a25">
+<meta name="color-scheme" content="dark">
+<meta name="description" content="棋牌游戏中心：五子棋、象棋、国际象棋、围棋、跳棋、斗兽棋、飞行棋、黑白棋、跑得快、锄大地、德州扑克、二十一点、多规则麻将、斗地主残局——全部强 AI 对弈 + 残局挑战。">
+<title>棋牌游戏中心 · 强AI对弈 + 残局挑战</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230f4038'/%3E%3Ctext x='32' y='44' font-size='34' text-anchor='middle' fill='%23f0c674'%3E♟%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="assets/style.css">
+<style>
+.hub { max-width: 720px; margin: 0 auto; width: 100%; padding: 0 12px calc(20px + var(--safe-b)); }
+.hero { text-align: center; padding: 22px 8px 6px; }
+.hero .logo { font-size: 40px; line-height: 1; filter: drop-shadow(0 4px 12px rgba(240,198,116,.35)); }
+.hero h1 { margin-top: 8px; font-size: 21px; letter-spacing: 1px; background: linear-gradient(90deg, var(--gold-2), var(--gold), var(--gold-lo)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.hero p { margin-top: 6px; font-size: 12px; color: var(--ink-3); letter-spacing: 2px; }
+.cat { display: flex; align-items: center; gap: 8px; margin: 18px 2px 10px; }
+.cat .bar { width: 4px; height: 16px; border-radius: 2px; background: linear-gradient(180deg, var(--gold-2), var(--gold-lo)); }
+.cat h2 { font-size: 15px; color: var(--gold); letter-spacing: 1px; }
+.cat .cnt { font-size: 11px; color: var(--ink-3); margin-left: auto; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+.gcard {
+  position: relative; display: flex; flex-direction: column; gap: 4px;
+  padding: 14px 12px 12px; border-radius: 16px; text-align: left;
+  border: 1px solid var(--line);
+  background: linear-gradient(160deg, rgba(29,122,99,.18), rgba(15,64,56,.3) 55%, rgba(6,26,23,.55));
+  box-shadow: var(--sh-1); transition: transform .12s var(--ease);
+}
+.gcard:active { transform: scale(.97); }
+.gcard .gic { font-size: 30px; line-height: 1.2; }
+.gcard .gname { font-size: 15px; font-weight: 700; color: var(--ink); }
+.gcard .gdesc { font-size: 11.5px; color: var(--ink-3); line-height: 1.5; min-height: 34px; }
+.gcard .gtags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+.gcard .gtag { font-size: 10px; padding: 2px 7px; border-radius: 999px; border: 1px solid rgba(240,198,116,.3); color: var(--gold); }
+.gcard .gtag.dim { border-color: var(--line); color: var(--ink-3); }
+.gcard.wip { opacity: .5; }
+.gcard.wip .gname::after { content: "开发中"; font-size: 9px; vertical-align: super; margin-left: 4px; color: var(--red-2); }
+.foot { text-align: center; font-size: 11px; color: var(--ink-3); padding: 18px 0 6px; line-height: 1.8; }
+@media (max-width: 380px) { .grid { grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); } }
+</style>
+</head>
+<body>
+<div class="app">
+<main class="main" style="justify-content:flex-start">
+<div class="hub">
+<div class="hero">
+  <div class="logo">🎴</div>
+  <h1>棋牌游戏中心</h1>
+  <p>强 AI 对弈 · 残局挑战 · 全部离线可玩</p>
+</div>
+<div id="cats"></div>
+<div class="foot">AI 与残局生成全部在浏览器本地实时运算 · 无需联网对战服务器<br>手机横竖屏皆宜 · 触控优化</div>
+</div>
+</main>
+</div>
+<script src="assets/common.js"></script>
+<script>
+'use strict';
+const CATS = [
+  { name: '棋类对弈', games: [
+    { id:'gomoku',    icon:'⚫', name:'五子棋',   desc:'VCF/VCT 算杀器 + 深度搜索，连珠攻杀残局', tags:['算杀','残局'], ready:true },
+    { id:'xiangqi',   icon:'♟', name:'中国象棋',  desc:'chessdb 云库接入 + 置换表引擎，经典杀局残局', tags:['云库','残局'], ready:true },
+    { id:'chess',     icon:'♞', name:'国际象棋',  desc:'chessdb 开局库接入 + 置换表引擎，将杀残局', tags:['云库','残局'], ready:true },
+    { id:'go',        icon:'⚪', name:'围棋',      desc:'9/13 路，死活吃子残局挑战', tags:['AI','死活题'], ready:true },
+    { id:'checkers',  icon:'🔷', name:'跳棋',      desc:'中国跳棋对抗 AI，争先残局', tags:['AI','残局'], ready:true },
+    { id:'jungle',    icon:'🐘', name:'斗兽棋',    desc:'河流陷阱全规则，深度对抗 AI', tags:['强AI','残局'], ready:true },
+    { id:'ludo',      icon:'✈️', name:'飞行棋',    desc:'经典四色飞行棋，必胜残局挑战', tags:['AI','残局'], ready:true },
+    { id:'reversi',   icon:'🟢', name:'黑白棋',    desc:'终局全量精算，一步不苟', tags:['强AI','终局精算'], ready:true }
+  ]},
+  { name: '牌类对弈', games: [
+    { id:'doudizhu',  icon:'♠', name:'斗地主残局', desc:'完全信息求解 + 拆牌估值强化防守', tags:['残局','名作'], ready:true },
+    { id:'paodekuai', icon:'🃏', name:'跑得快',    desc:'十五张跑得快，能管必管，算牌型 AI', tags:['强AI','残局'], ready:true },
+    { id:'bigtwo',    icon:'🎴', name:'锄大地',    desc:'港式 Big Two，牌型组合 AI', tags:['AI','残局'], ready:true },
+    { id:'holdem',    icon:'💰', name:'德州扑克',  desc:'蒙特卡洛胜率 AI，河牌决策挑战', tags:['强AI','决策题'], ready:true },
+    { id:'blackjack', icon:'🎲', name:'二十一点',  desc:'基本策略 + 算牌，剧本残局挑战', tags:['策略','挑战'], ready:true }
+  ]},
+  { name: '麻将馆', games: [
+    { id:'mahjong',   icon:'🀄', name:'多规则麻将', desc:'立直日麻 / 广东 / 国标 / 血战到底', tags:['四规则','听牌残局'], ready:true }
+  ]}
+];
+const cats = document.getElementById('cats');
+CATS.forEach(cat => {
+  const grid = document.createElement('div'); grid.className = 'grid';
+  cat.games.forEach(g => {
+    const card = document.createElement('button');
+    card.className = 'gcard' + (g.ready ? '' : ' wip');
+    const tags = g.tags.map(t => `<span class="gtag${g.ready?'':' dim'}">${t}</span>`).join('');
+    card.innerHTML = `<span class="gic">${g.icon}</span><span class="gname">${g.name}</span><span class="gdesc">${g.desc}</span><span class="gtags">${tags}</span>`;
+    card.addEventListener('click', () => {
+      if (!g.ready) { C.toast('该游戏正在开发中，敬请期待'); return; }
+      C.sfx.click();
+      location.href = g.id + '.html';
+    });
+    grid.appendChild(card);
+  });
+  const catEl = document.createElement('div');
+  catEl.className = 'cat';
+  catEl.innerHTML = `<span class="bar"></span><h2>${cat.name}</h2><span class="cnt">${cat.games.length} 款</span>`;
+  cats.appendChild(catEl);
+  cats.appendChild(grid);
+});
+</script>
+</body>
+</html>

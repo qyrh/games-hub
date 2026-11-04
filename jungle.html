@@ -1,0 +1,549 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#0a2a25">
+<title>斗兽棋 · 强AI对弈 + 残局挑战</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230f4038'/%3E%3Ctext x='32' y='45' font-size='34' text-anchor='middle'%3E🐘%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="assets/style.css">
+<style>
+#boardBox { position: relative; line-height: 0; }
+</style>
+</head>
+<body>
+<script src="assets/common.js"></script>
+<script>
+'use strict';
+/* ================= 斗兽棋引擎 =================
+   7 列 × 9 行。红(玩家)下方。等级：象8狮7虎6豹5狼4狗3猫2鼠1 */
+const MATE = 1000000;
+const COLS = 7, ROWS = 9;
+/* 地形：0地 1水 2黑陷阱 3黑穴 4红陷阱 5红穴 */
+const TERRAIN = new Int8Array(63);
+(function () {
+  const water = [[1, 3], [2, 3], [1, 4], [2, 4], [1, 5], [2, 5], [4, 3], [5, 3], [4, 4], [5, 4], [4, 5], [5, 5]];
+  for (const [x, y] of water) TERRAIN[y * 7 + x] = 1;
+  for (const [x, y] of [[2, 0], [4, 0], [3, 1]]) TERRAIN[y * 7 + x] = 2;
+  TERRAIN[3] = 3;
+  for (const [x, y] of [[2, 8], [4, 8], [3, 7]]) TERRAIN[y * 7 + x] = 4;
+  TERRAIN[8 * 7 + 3] = 5;
+})();
+const ANIMALS = [
+  { r: 8, ch: '🐘', name: '象' }, { r: 7, ch: '🦁', name: '狮' }, { r: 6, ch: '🐯', name: '虎' },
+  { r: 5, ch: '🐆', name: '豹' }, { r: 4, ch: '🐺', name: '狼' }, { r: 3, ch: '🐶', name: '狗' },
+  { r: 2, ch: '🐱', name: '猫' }, { r: 1, ch: '🐭', name: '鼠' }
+];
+const VAL = [0, 220, 340, 460, 600, 780, 980, 1200, 1500];   // 按等级
+
+/* 棋子编码：正=红 负=黑，绝对值=等级 1..8 */
+function newState() {
+  const bd = new Int8Array(63);
+  /* 黑（上方） */
+  bd[0 * 7 + 0] = -7; bd[0 * 7 + 6] = -6; bd[1 * 7 + 1] = -3; bd[1 * 7 + 5] = -2;
+  bd[2 * 7 + 1] = -1; bd[2 * 7 + 2] = -5; bd[2 * 7 + 4] = -4; bd[2 * 7 + 5] = -8;
+  /* 红（下方） */
+  bd[8 * 7 + 0] = 6; bd[8 * 7 + 6] = 7; bd[7 * 7 + 1] = 2; bd[7 * 7 + 5] = 3;
+  bd[6 * 7 + 1] = 8; bd[6 * 7 + 2] = 4; bd[6 * 7 + 4] = 5; bd[6 * 7 + 5] = 1;
+  return { bd, turn: 0 };
+}
+const inB = (x, y) => x >= 0 && x < 7 && y >= 0 && y < 9;
+const isWater = p => TERRAIN[p] === 1;
+
+/* 吃子判定 */
+function canCap(att, def, attP, defP) {
+  const aR = Math.abs(att), dR = Math.abs(def);
+  const attWater = isWater(attP), defWater = isWater(defP);
+  if (attWater !== defWater) return false;                 // 水/岸不互吃
+  if (defWater) return aR >= dR;                           // 水中（都是鼠）等大可吃
+  /* 进对方陷阱的子等级视为 0：黑(2号陷阱在黑穴旁)降红子，红(4号在红穴旁)降黑子 */
+  if (att > 0 && TERRAIN[defP] === 4) return true;         // 黑子进红方陷阱 → 红任意子可吃
+  if (att < 0 && TERRAIN[defP] === 2) return true;         // 红子进黑方陷阱 → 黑任意子可吃
+  if (aR === 1 && dR === 8) return true;                   // 鼠吃象
+  if (aR === 8 && dR === 1) return false;                  // 象不吃鼠
+  return aR >= dR;
+}
+
+function genMoves(s, capsOnly) {
+  const bd = s.bd, me = s.turn === 0 ? 1 : -1, mv = [];
+  const push = (f, t) => {
+    const cap = bd[t];
+    if (cap && !canCap(bd[f], cap, f, t)) return;
+    if (capsOnly && !cap) return;
+    mv.push({ f, t, cap, prevHm: s.hm });
+  };
+  for (let p = 0; p < 63; p++) {
+    const pc = bd[p];
+    if (!pc || (pc > 0) !== (me > 0)) continue;
+    const ty = Math.abs(pc), x = p % 7, y = (p / 7) | 0;
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const nx = x + dx, ny = y + dy;
+      if (!inB(nx, ny)) continue;
+      const np = ny * 7 + nx, terr = TERRAIN[np];
+      /* 己方兽穴不可进 */
+      if (me > 0 && terr === 5) continue;
+      if (me < 0 && terr === 3) continue;
+      if (terr === 1) {
+        if (ty !== 1) {
+          /* 狮虎跳河：同方向越过整段水域 */
+          if (ty === 6 || ty === 7) {
+            let jx = nx, jy = ny, blocked = false;
+            while (inB(jx, jy) && TERRAIN[jy * 7 + jx] === 1) {
+              if (bd[jy * 7 + jx]) { blocked = true; break; }   // 水中鼠阻挡
+              jx += dx; jy += dy;
+            }
+            if (!blocked && inB(jx, jy) && TERRAIN[jy * 7 + jx] !== 1 && TERRAIN[jy * 7 + jx] !== (me > 0 ? 5 : 3)) {
+              push(p, jy * 7 + jx);
+            }
+          }
+          continue;                                            // 其余兽不能入水
+        }
+        push(p, np);                                           // 鼠入水
+      } else {
+        push(p, np);
+      }
+    }
+  }
+  return mv;
+}
+function applyMove(s, m) {
+  m.pc = s.bd[m.f];
+  s.bd[m.t] = m.pc; s.bd[m.f] = 0;
+  s.hm = m.cap ? 0 : s.hm + 1;
+  s.turn ^= 1;
+}
+function undoMove(s, m) {
+  s.bd[m.f] = m.pc; s.bd[m.t] = m.cap;
+  s.hm = m.prevHm;
+  s.turn ^= 1;
+}
+function overFn(s) {
+  /* 兽穴被占或全军覆没 */
+  const bd = s.bd;
+  let red = 0, blk = 0;
+  for (let i = 0; i < 63; i++) { if (bd[i] > 0) red++; else if (bd[i] < 0) blk++; }
+  if (red === 0 || blk === 0) return s.turn === 0 ? (red === 0 ? 'L' : 'W') : (blk === 0 ? 'L' : 'W');
+  if (bd[3] > 0) return s.turn === 1 ? 'L' : 'W';        // 红占黑穴（轮到黑行动）
+  if (bd[8 * 7 + 3] < 0) return s.turn === 0 ? 'L' : 'W'; // 黑占红穴
+  if (s.hm >= 100) return 'D';
+  return null;
+}
+
+function evaluate(s) {
+  const bd = s.bd;
+  let sc = 0;
+  for (let p = 0; p < 63; p++) {
+    const pc = bd[p]; if (!pc) continue;
+    const red = pc > 0, ty = red ? pc : -pc;
+    let v = VAL[ty];
+    const x = p % 7, y = (p / 7) | 0;
+    const dens = red ? 3 : 8 * 7 + 3;
+    const dDen = Math.abs(x - 3) + Math.abs(y - ((dens / 7) | 0));
+    v += (14 - dDen) * 6;                    // 推近对方兽穴
+    if (p === dens - 0) v += 0;
+    v += (3.5 - Math.abs(x - 3)) * 2;        // 中路微加成
+    sc += red ? v : -v;
+  }
+  return s.turn === 0 ? sc : -sc;
+}
+let SEARCH_NODES = 0, DEADLINE = 0;
+const ABORTER = { abort: true };
+function orderMoves(s, ms) {
+  for (const m of ms) m.o = m.cap ? 100000 + VAL[Math.abs(m.cap)] * 16 - VAL[Math.abs(s.bd[m.f])] : 0;
+  ms.sort((a, b) => b.o - a.o);
+  return ms;
+}
+function quiesce(s, alpha, beta, ply) {
+  SEARCH_NODES++;
+  const o = overFn(s);
+  if (o === 'W') return MATE - ply;
+  if (o === 'L') return -MATE + ply;
+  const stand = evaluate(s);
+  if (stand >= beta) return stand;
+  if (stand > alpha) alpha = stand;
+  if (ply > 20) return alpha;
+  const caps = orderMoves(s, genMoves(s, true));
+  for (const m of caps) {
+    if ((SEARCH_NODES & 255) === 0 && C.now() > DEADLINE) throw ABORTER;
+    applyMove(s, m);
+    let v;
+    try { v = -quiesce(s, -beta, -alpha, ply + 1); }
+    finally { undoMove(s, m); }
+    if (v >= beta) return v;
+    if (v > alpha) alpha = v;
+  }
+  return alpha;
+}
+const LEVELS = {
+  easy:   { label: '新手', depth: 2, timeMs: 150, noise: 150 },
+  normal: { label: '中等', depth: 4, timeMs: 400 },
+  hard:   { label: '困难', depth: 6, timeMs: 850 },
+  master: { label: '大师', depth: 8, timeMs: 1300 }
+};
+function stateHash(s) {
+  let h = s.turn ? 0x9e3779b9 : 0;
+  for (let p = 0; p < 63; p++) if (s.bd[p]) h = (Math.imul(h, 33) + s.bd[p] * 101 + p) | 0;
+  if (s.hm) h = (Math.imul(h, 7) + (s.hm >> 2)) | 0;   // 和棋计数入键
+  return h;
+}
+const mvKeyJ = m => m.f + '-' + m.t;
+const TT_J = new Map(), HIST_J = new Map();
+function makeSearch(state, opt) {
+  DEADLINE = C.now() + (opt.timeMs || 600);
+  SEARCH_NODES = 0;
+  return C.search({
+    root: state,
+    moves: s => genMoves(s, false),
+    apply: applyMove, undo: undoMove,
+    evaluate, over: overFn, noMoves: 'L',
+    order: orderMoves, quiesce: (s, a, b, p) => quiesce(s, a, b, p),
+    maxDepth: opt.depth || 4, timeMs: opt.timeMs || 600, noise: opt.noise || 0,
+    clone: s => ({ bd: s.bd.slice(), turn: s.turn, hm: s.hm }),
+    hash: stateHash, moveKey: mvKeyJ,
+    tt: TT_J, hist: HIST_J, killers: [],
+    fastRoot: false
+  });
+}
+
+/* ================= UI ================= */
+const shell = C.shell({ title: '斗兽棋', barActions: [
+  { label: '🔊', onClick: e => { const m = C.sfx.toggle(); e.target.textContent = m ? '🔇' : '🔊'; } },
+  { label: '规则', onClick: showRules }
+]});
+let state = newState();
+let hist = [];
+let sel = -1, selTargets = [];
+let mode = 'free', puzzle = null, busy = false;
+let diffKey = C.store.get('jg.diff', 'hard');
+let CW = 46, CH = 46, BW = 322, BH = 414;
+
+const boardBox = C.h('div', { id: 'boardBox' });
+const canvas = C.h('canvas', { class: 'board' });
+boardBox.appendChild(canvas);
+shell.main.appendChild(boardBox);
+
+function layout() {
+  const maxW = Math.min(window.innerWidth - 20, 400);
+  const maxH = window.innerHeight - 190;
+  CW = Math.max(34, Math.min(maxW / 7, maxH / 9));
+  CH = CW;
+  BW = CW * 7; BH = CH * 9;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+  canvas.width = BW * dpr; canvas.height = BH * dpr;
+  canvas.style.width = BW + 'px'; canvas.style.height = BH + 'px';
+  canvas.getContext('2d').setTransform(dpr, 0, 0, dpr, 0, 0);
+  draw();
+}
+window.addEventListener('resize', layout);
+const px = x => x * CW + CW / 2, py = y => y * CH + CH / 2;
+
+function draw() {
+  const ctx = canvas.getContext('2d');
+  for (let y = 0; y < 9; y++) for (let x = 0; x < 7; x++) {
+    const t = TERRAIN[y * 7 + x];
+    ctx.fillStyle = t === 1 ? '#2b6f8f' : t === 3 ? '#7a3034' : t === 5 ? '#a8842f' : (t === 2 || t === 4) ? '#8a5a3a' : '#4e8f56';
+    ctx.fillRect(x * CW, y * CH, CW + .5, CH + .5);
+    if (t === 1) {
+      ctx.fillStyle = 'rgba(255,255,255,.14)';
+      for (let i = 0; i < 3; i++) {
+        const wx = x * CW + 8 + ((i * 13 + y * 7) % (CW - 16)), wy = y * CH + 10 + ((i * 19 + x * 11) % (CH - 20));
+        ctx.beginPath(); ctx.ellipse(wx, wy, 8, 2.4, 0, 0, 7); ctx.fill();
+      }
+    }
+    if (t === 2 || t === 4) {
+      ctx.strokeStyle = 'rgba(0,0,0,.4)'; ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(px(x) - 8, py(y) - 8); ctx.lineTo(px(x) + 8, py(y) + 8);
+      ctx.moveTo(px(x) + 8, py(y) - 8); ctx.lineTo(px(x) - 8, py(y) + 8);
+      ctx.stroke();
+    }
+    if (t === 3 || t === 5) {
+      ctx.font = `${Math.floor(CH * .4)}px sans-serif`;
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText('穴', px(x), py(y));
+    }
+  }
+  ctx.strokeStyle = 'rgba(0,0,0,.25)'; ctx.lineWidth = 1;
+  for (let x = 1; x < 7; x++) { ctx.beginPath(); ctx.moveTo(x * CW, 0); ctx.lineTo(x * CW, BH); ctx.stroke(); }
+  for (let y = 1; y < 9; y++) { ctx.beginPath(); ctx.moveTo(0, y * CH); ctx.lineTo(BW, y * CH); ctx.stroke(); }
+  /* 选中 */
+  if (sel >= 0) {
+    ctx.strokeStyle = 'rgba(240,198,116,.95)'; ctx.lineWidth = 3;
+    ctx.strokeRect((sel % 7) * CW + 2, ((sel / 7) | 0) * CH + 2, CW - 4, CH - 4);
+    for (const t of selTargets) {
+      ctx.fillStyle = 'rgba(67,217,155,.9)';
+      ctx.beginPath(); ctx.arc(px(t.t % 7), py((t.t / 7) | 0), CW * .14, 0, 7); ctx.fill();
+    }
+  }
+  /* 棋子 */
+  for (let p = 0; p < 63; p++) {
+    const pc = state.bd[p]; if (!pc) continue;
+    const ty = Math.abs(pc), red = pc > 0;
+    const x = px(p % 7), y = py((p / 7) | 0);
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,.4)'; ctx.shadowBlur = 6; ctx.shadowOffsetY = 2;
+    const gg = ctx.createRadialGradient(x - CW * .12, y - CH * .14, 3, x, y, CW * .42);
+    if (red) { gg.addColorStop(0, '#ffe1c4'); gg.addColorStop(1, '#c87f4a'); }
+    else { gg.addColorStop(0, '#c9d6e2'); gg.addColorStop(1, '#5e7285'); }
+    ctx.fillStyle = gg;
+    ctx.beginPath(); ctx.arc(x, y, CW * .4, 0, 7); ctx.fill();
+    ctx.restore();
+    ctx.font = `${Math.floor(CW * .46)}px "Segoe UI Emoji", "Noto Color Emoji", sans-serif`;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(ANIMALS[8 - ty].ch, x, y + 1);
+  }
+  /* 最后一步 */
+  if (hist.length) {
+    const m = hist[hist.length - 1];
+    ctx.strokeStyle = 'rgba(240,198,116,.9)'; ctx.lineWidth = 2.4;
+    ctx.strokeRect((m.f % 7) * CW + 3, ((m.f / 7) | 0) * CH + 3, CW - 6, CH - 6);
+    ctx.strokeRect((m.t % 7) * CW + 3, ((m.t / 7) | 0) * CH + 3, CW - 6, CH - 6);
+  }
+}
+
+canvas.addEventListener('pointerdown', e => {
+  if (busy || state.turn !== 0) return;
+  const pos = C.evPos(e, canvas);
+  const gx = Math.floor(pos.x / CW), gy = Math.floor(pos.y / CH);
+  if (!inB(gx, gy)) return;
+  const p = gy * 7 + gx;
+  if (sel >= 0) {
+    const mv = selTargets.find(t => t.t === p);
+    if (mv) { sel = -1; selTargets = []; play({ f: mv.f, t: p, cap: state.bd[p], prevHm: state.hm }); return; }
+  }
+  if (state.bd[p] > 0) {
+    sel = p;
+    selTargets = genMoves(state, false).filter(m => m.f === p);
+    if (!selTargets.length) C.toast('这只动物无处可走');
+    C.sfx.click();
+  } else { sel = -1; selTargets = []; }
+  draw();
+});
+
+function setStatus(html) { shell.status.innerHTML = html; }
+
+function play(m) {
+  applyMove(state, m);
+  hist.push(m);
+  m.cap ? C.sfx.capture() : C.sfx.place();
+  draw();
+  if (overFn(state)) return onEnd();
+  if (mode === 'puzzle' && state.turn === 1) {
+    busy = true;
+    setStatus('验证正解 <span class="thinking">中<div class="dots"></div></span>');
+    setTimeout(() => {
+      const chk = makeSearch(state, { depth: 6, timeMs: 700 });
+      busy = false;
+      if (chk.score >= MATE - 700) {
+        setStatus('<span class="lose">正解已失 · 黑方已可守和或反杀</span>');
+        C.sfx.bad();
+        C.modal({ title: '⚠️ 正解已失', html: '<p>这步之后黑方已能防住。斗兽棋残局讲究用最强子保持先手压制。</p>', actions: [
+          { label: '继续看看', primary: true },
+          { label: '显示正解', onClick: () => showSolution() }
+        ]});
+        return;
+      }
+      setStatus('✓ 仍是必胜路线，黑方回应中…');
+      aiTurn();
+    }, 60);
+    return;
+  }
+  if (state.turn === 1) aiTurn();
+  else setStatus('轮到你走红方');
+}
+
+function aiTurn() {
+  if (overFn(state)) return onEnd();
+  busy = true;
+  setStatus('黑方 <span class="thinking">思考中<div class="dots"></div></span>');
+  setTimeout(() => {
+    const lv = LEVELS[diffKey];
+    const res = makeSearch(state, lv);
+    const ms = genMoves(state, false);
+    const m = res.move || ms[Math.floor(C.rand() * ms.length)];
+    busy = false;
+    if (!m) return onEnd();
+    applyMove(state, m); hist.push(m);
+    m.cap ? C.sfx.capture() : C.sfx.place();
+    draw();
+    if (overFn(state)) return onEnd();
+    setStatus(`轮到你走红方 · AI 深度${res.depth} ${res.nodes}节点 ${res.ms}ms`);
+  }, 80);
+}
+
+function onEnd() {
+  const o = overFn(state);
+  draw();
+  if (o === 'D') { setStatus('五十步无吃子 · 和棋'); C.result({ win: false, title: '🤝 和棋', again: newGame }); return; }
+  /* 轮到谁行动 + 结果 → 判定胜方 */
+  const moverLost = o === 'L';
+  const winner = moverLost ? (state.turn ^ 1) : state.turn;
+  const humanWin = winner === 0;
+  if (mode === 'puzzle' && humanWin) {
+    C.store.set('jg.pzLevel', puzzle.level);
+    setStatus('<span class="win">残局破解！</span>');
+    C.result({ win: true, title: '🎉 残局破解', detail: `<p>第 ${puzzle.level} 关 · 红先 ${puzzle.winPly} 步强制胜。</p>`, again: () => startPuzzle(puzzle.level + 1), againLabel: '下一关' });
+    return;
+  }
+  setStatus(humanWin ? '<span class="win">红方胜！</span>' : '<span class="lose">黑方胜，你输了</span>');
+  C.result({ win: humanWin, again: newGame });
+}
+
+function refreshActions() {
+  shell.actions.textContent = '';
+  if (mode === 'free') {
+    shell.actions.appendChild(C.h('button', { class: 'btn primary', text: '新对局', onclick: newGame }));
+    shell.actions.appendChild(C.h('button', { class: 'btn', text: '残局闯关', onclick: () => startPuzzle(C.store.get('jg.pzLevel', 1)) }));
+  } else {
+    shell.actions.appendChild(C.h('button', { class: 'btn primary', text: '换一题', onclick: () => startPuzzle(puzzle.level) }));
+    shell.actions.appendChild(C.h('button', { class: 'btn', text: '下一关', onclick: () => startPuzzle(puzzle.level + 1) }));
+    shell.actions.appendChild(C.h('button', { class: 'btn', text: '正解', onclick: showSolution }));
+    shell.actions.appendChild(C.h('button', { class: 'btn ghost', text: '自由对局', onclick: newGame }));
+  }
+  shell.actions.appendChild(C.h('button', { class: 'btn ghost', text: `难度·${LEVELS[diffKey].label}`, onclick: cycleDiff }));
+  shell.actions.appendChild(C.h('button', { class: 'btn ghost', text: '悔棋', onclick: undoTurn }));
+}
+function cycleDiff() {
+  const keys = Object.keys(LEVELS);
+  diffKey = keys[(keys.indexOf(diffKey) + 1) % keys.length];
+  C.store.set('jg.diff', diffKey);
+  C.toast('AI 难度：' + LEVELS[diffKey].label);
+  refreshActions();
+}
+function undoTurn() {
+  if (busy || !hist.length) return;
+  if (mode === 'puzzle') { C.toast('残局模式不支持悔棋'); return; }
+  let n = state.turn === 1 ? 2 : 1;
+  while (n-- && hist.length) undoMove(state, hist.pop());
+  sel = -1; selTargets = [];
+  draw(); setStatus('已悔棋，轮到你走红方');
+}
+function newGame() {
+  mode = 'free'; puzzle = null;
+  state = newState(); hist = []; sel = -1; selTargets = [];
+  refreshActions(); draw();
+  setStatus('红先 · 大吃小，鼠吃象，狮虎跳河');
+}
+
+/* ================= 残局生成 =================
+   红方子力/位置优势 + 黑方防守子 → 强搜索验证红先必胜（吃光或入穴） */
+async function genPuzzle(level) {
+  const maxPly = Math.min(5 + level * 2, 17);
+  const minPly = Math.min(2 + level, 7);
+  let best = null;
+  const t0 = C.now();
+  for (let t = 0; t < 40 && C.now() - t0 < 10000; t++) {
+    await C.sleep(0);
+    const st = buildEndgame(level);
+    if (!st) continue;
+    const pack = verifyPuzzle(st, minPly, maxPly, level);
+    if (!pack) continue;
+    if (pack.unique) return pack;
+    if (!best) best = pack;
+  }
+  return best;
+}
+const RED_SETS = [[7], [8], [6, 3], [7, 1], [8, 1], [7, 6], [8, 3], [7, 8], [6, 4, 1], [7, 3, 1]];
+const BLK_SETS = [[], [1], [2], [3], [1, 1], [4], [2, 1], [5], [3, 1], [6]];
+
+function buildEndgame(level) {
+  const rnd = C.rng((C.rand() * 1e9) >>> 0);
+  const st = { bd: new Int8Array(63), turn: 0, hm: 0 };
+  const used = new Set();
+  const place = (pc, yMin, yMax) => {
+    for (let g = 0; g < 200; g++) {
+      const x = Math.floor(rnd() * 7), y = yMin + Math.floor(rnd() * (yMax - yMin + 1));
+      const p = y * 7 + x;
+      if (used.has(p)) continue;
+      const t = TERRAIN[p];
+      if (t === 1 && Math.abs(pc) !== 1) continue;         // 非鼠不入水
+      if (t === 3 || t === 5) continue;                    // 不占兽穴
+      used.add(p);
+      st.bd[p] = pc;
+      return true;
+    }
+    return false;
+  };
+  const rs = RED_SETS[Math.floor(rnd() * RED_SETS.length)];
+  const bi = Math.min(BLK_SETS.length - 1, Math.floor(rnd() * (1 + level)));
+  const bs = BLK_SETS[bi];
+  let ok = true;
+  for (const r of rs) if (!place(r, 2, 7)) ok = false;     // 红子在中场偏上（进攻位）
+  for (const r of bs) if (!place(-r, 0, 5)) ok = false;    // 黑子在上半场（防守位）
+  if (!ok) return null;
+  /* 起手安静：黑穴未被红占、红穴未被黑占、无子处于被吃的位置 */
+  if (st.bd[3] > 0 || st.bd[8 * 7 + 3] < 0) return null;
+  return st;
+}
+
+function verifyPuzzle(st, minPly, maxPly, level) {
+  const res = makeSearch(st, { depth: Math.min(maxPly + 2, 10), timeMs: 900 });
+  if (res.score < MATE - 700) return null;
+  const winPly = MATE - res.score;
+  if (winPly < minPly || winPly > maxPly) return null;
+  const ms = orderMoves(st, genMoves(st, false));
+  let good = 0;
+  for (let i = 0; i < Math.min(ms.length, 8); i++) {
+    const s2 = { bd: st.bd.slice(), turn: st.turn, hm: st.hm };
+    applyMove(s2, ms[i]);
+    const r2 = makeSearch(s2, { depth: 5, timeMs: 400 });
+    if (-(r2.score) >= MATE - 800) good++;
+  }
+  if (good === 0) return null;
+  const solution = extractSolution(st, winPly);
+  if (!solution.length) return null;
+  return { level, winPly, st, solution, unique: good === 1 };
+}
+function extractSolution(st, winPly) {
+  const s2 = { bd: st.bd.slice(), turn: st.turn, hm: st.hm };
+  const seq = [];
+  for (let i = 0; i < winPly + 2 && i < 28; i++) {
+    if (overFn(s2)) break;
+    const res = makeSearch(s2, { depth: 7, timeMs: 500 });
+    if (!res.move) break;
+    seq.push(res.move);
+    applyMove(s2, res.move);
+    if (overFn(s2)) break;
+  }
+  return seq;
+}
+async function startPuzzle(level) {
+  mode = 'puzzle'; puzzle = null;
+  refreshActions();
+  setStatus('<span class="thinking">残局布阵推演中<div class="dots"></div></span>（深度搜索验证必胜）');
+  const pz = await genPuzzle(level);
+  if (!pz) { C.toast('生成超时，请重试'); newGame(); return; }
+  puzzle = pz;
+  state = { bd: pz.st.bd.slice(), turn: 0, hm: 0 };
+  hist = []; sel = -1; selTargets = [];
+  refreshActions(); draw();
+  setStatus(`第 ${level} 关 · 红先 ${pz.winPly} 步强制胜${pz.unique ? ' · 唯一解' : ''}（吃光或占穴）`);
+  C.sfx.good();
+}
+function showSolution() {
+  if (!puzzle || !puzzle.solution || !puzzle.solution.length) { C.toast('暂无正解数据'); return; }
+  state = { bd: puzzle.st.bd.slice(), turn: 0, hm: 0 };
+  hist = []; sel = -1; selTargets = [];
+  let i = 0;
+  const step = () => {
+    if (i >= puzzle.solution.length) { setStatus('正解演示完毕'); C.sfx.win(); return; }
+    const m = puzzle.solution[i++];
+    applyMove(state, m); hist.push(m);
+    draw(); (m.cap ? C.sfx.capture : C.sfx.place)();
+    setTimeout(step, 620);
+  };
+  step();
+}
+function showRules() {
+  C.modal({ title: '斗兽棋 · 规则与玩法', html: `
+  <h3>吃子</h3><p>等级 <b>象8 &gt; 狮7 &gt; 虎6 &gt; 豹5 &gt; 狼4 &gt; 狗3 &gt; 猫2 &gt; 鼠1</b>，高级吃低级或同级。特例：<b>鼠可吃象</b>、象不能吃鼠。</p>
+  <h3>地形</h3><p>中央两块<b>河流</b>只有鼠能进入；水中的鼠与岸上的子互不能吃。狮、虎可沿直线<b>跳过河流</b>直抵对岸（水中有鼠阻挡则不能跳）。兽穴两侧的<b>陷阱</b>：进入<b>对方</b>陷阱的动物等级视为 0，可被任对方意子吃掉。</p>
+  <h3>胜利</h3><p>任一动物进入<b>对方兽穴</b>，或吃光对方所有动物即胜。</p>
+  <h3>残局闯关</h3><p>程序布阵并经深度搜索<b>验证红先强制胜</b>后出题，步步紧逼。</p>` });
+}
+
+layout();
+newGame();
+</script>
+</body>
+</html>

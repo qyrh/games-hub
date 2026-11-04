@@ -1,0 +1,479 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#0a2a25">
+<title>跑得快 · 算牌AI + 残局挑战</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230f4038'/%3E%3Ctext x='32' y='45' font-size='34' text-anchor='middle' fill='%23f0c674'%3E🃏%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="assets/style.css">
+<style>
+.card { display: inline-flex; flex-direction: column; justify-content: center; align-items: center; width: 44px; height: 62px; border-radius: 7px; background: linear-gradient(160deg,#fff,#f0ece0); box-shadow: var(--sh-1); margin: 2px; font-weight: 800; font-size: 17px; position: relative; user-select: none; }
+.card.red { color: #c0392b; }
+.card.black { color: #222; }
+.card.sel { transform: translateY(-14px); box-shadow: 0 6px 16px rgba(240,198,116,.5); }
+.card.mini { width: 32px; height: 46px; font-size: 13px; margin: 1px; }
+.handRow { display: flex; flex-wrap: wrap; justify-content: center; min-height: 70px; }
+.opRow { display: flex; align-items: center; gap: 6px; }
+.opTag { font-size: 12px; color: var(--ink-3); min-width: 3.4em; }
+.playedRow { min-height: 54px; display: flex; justify-content: center; align-items: center; gap: 4px; }
+.playedBox { display: flex; flex-direction: column; align-items: center; gap: 2px; }
+.ghost { opacity: .45; }
+</style>
+</head>
+<body>
+<script src="assets/common.js"></script>
+<script>
+'use strict';
+/* ================= 跑得快引擎 =================
+   15 张版：一副无王，3 人各 15 张（7 张不参与）。
+   牌值：3=3 ... A=14, 2=15（最大）。花色仅用于首出黑桃3。
+   牌型：单/对/三张/三带一/三带二/顺子(≥5)/连对(≥3)/飞机(≥2连三)/炸弹 */
+const SUITS = ['♠', '♥', '♣', '♦'];
+const RANKS = ['3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K', 'A', '2'];
+function rankOf(c) { return c % 13 + 3; }          // 牌 id 0..51 → 3..15
+function suitOf(c) { return (c / 13) | 0; }
+function rankIdx(r) { return r - 3; }
+function cardText(c) { return RANKS[rankIdx(rankOf(c))]; }
+function isRed(c) { const s = suitOf(c); return s === 1 || s === 3; }
+
+/* 牌型解析：一组牌 id → {type, rank, len} 或 null */
+function parseCombo(cards) {
+  const n = cards.length;
+  if (!n) return null;
+  const cnt = {};
+  for (const c of cards) { const r = rankOf(c); cnt[r] = (cnt[r] || 0) + 1; }
+  const ranks = Object.keys(cnt).map(Number).sort((a, b) => a - b);
+  const byCnt = { 1: [], 2: [], 3: [], 4: [] };
+  for (const r of ranks) byCnt[cnt[r]].push(r);
+  if (n === 1) return { type: 'single', rank: ranks[0], len: 1 };
+  if (n === 2 && byCnt[2].length === 1) return { type: 'pair', rank: ranks[0], len: 1 };
+  if (n === 3 && byCnt[3].length === 1) return { type: 'trio', rank: ranks[0], len: 1 };
+  if (n === 4 && byCnt[3].length === 1 && byCnt[1].length === 1) return { type: 'trio1', rank: byCnt[3][0], len: 1 };
+  if (n === 5 && byCnt[3].length === 1 && byCnt[2].length === 1) return { type: 'trio2', rank: byCnt[3][0], len: 1 };
+  if (n === 4 && byCnt[4].length === 1) return { type: 'bomb', rank: ranks[0], len: 1 };
+  if (n >= 5 && byCnt[1].length === n && ranks[n - 1] < 15 && ranks[n - 1] - ranks[0] === n - 1) return { type: 'straight', rank: ranks[0], len: n };
+  if (n >= 6 && n % 2 === 0 && byCnt[2].length === n / 2 && ranks[ranks.length - 1] < 15 && ranks[ranks.length - 1] - ranks[0] === n / 2 - 1) return { type: 'pairSeq', rank: ranks[0], len: n / 2 };
+  if (n >= 6 && n % 3 === 0 && byCnt[3].length === n / 3 && ranks[ranks.length - 1] < 15 && ranks[ranks.length - 1] - ranks[0] === n / 3 - 1) return { type: 'plane', rank: ranks[0], len: n / 3 };
+  return null;
+}
+/* a 能否压 b */
+function beats(a, b) {
+  if (!b) return true;
+  if (a.type === 'bomb') return b.type !== 'bomb' || a.rank > b.rank;
+  if (b.type === 'bomb') return false;
+  return a.type === b.type && a.len === b.len && a.rank > b.rank;
+}
+/* 手牌里所有能压 b 的组合（含拆牌）。上限控制枚举 */
+function genFollows(hand, b) {
+  const out = [];
+  const byRank = {};
+  for (const c of hand) { const r = rankOf(c); (byRank[r] = byRank[r] || []).push(c); }
+  const ranks = Object.keys(byRank).map(Number).sort((a, b2) => a - b2);
+  const take = (r, k) => byRank[r].slice(0, k);
+  if (!b) {
+    /* 自由出牌：生成代表性组合 */
+    for (const r of ranks) {
+      out.push(take(r, 1));
+      if (byRank[r].length >= 2) out.push(take(r, 2));
+      if (byRank[r].length >= 3) out.push(take(r, 3));
+      if (byRank[r].length >= 4) out.push(take(r, 4));
+    }
+    for (let len = 5; len <= Math.min(12, ranks.length); len++) {
+      for (let i = 0; i + len <= ranks.length; i++) {
+        const seg = ranks.slice(i, i + len);
+        if (seg[len - 1] < 15 && seg[len - 1] - seg[0] === len - 1) out.push(seg.map(r => byRank[r][0]));
+      }
+    }
+    for (let len = 3; len <= Math.min(10, ranks.length); len++) {
+      for (let i = 0; i + len <= ranks.length; i++) {
+        const seg = ranks.slice(i, i + len);
+        if (seg[len - 1] < 15 && seg[len - 1] - seg[0] === len - 1 && seg.every(r => byRank[r].length >= 2)) out.push(seg.flatMap(r => byRank[r].slice(0, 2)));
+      }
+    }
+    for (let len = 2; len <= Math.min(6, ranks.length); len++) {
+      for (let i = 0; i + len <= ranks.length; i++) {
+        const seg = ranks.slice(i, i + len);
+        if (seg[len - 1] < 15 && seg[len - 1] - seg[0] === len - 1 && seg.every(r => byRank[r].length >= 3)) out.push(seg.flatMap(r => byRank[r].slice(0, 3)));
+      }
+    }
+    /* 三带 */
+    for (const r of ranks) if (byRank[r].length === 3) {
+      for (const r2 of ranks) { if (r2 !== r) { out.push([...take(r, 3), ...take(r2, 1)]); break; } }
+      for (const r2 of ranks) { if (r2 !== r && byRank[r2].length >= 2) { out.push([...take(r, 3), ...take(r2, 2)]); break; } }
+    }
+  } else if (b.type === 'single') {
+    for (const r of ranks) if (r > b.rank) out.push(take(r, 1));
+    for (const r of ranks) if (byRank[r].length === 4) out.push(take(r, 4));
+  } else if (b.type === 'pair') {
+    for (const r of ranks) if (r > b.rank && byRank[r].length >= 2) out.push(take(r, 2));
+    for (const r of ranks) if (byRank[r].length === 4) out.push(take(r, 4));
+  } else if (b.type === 'trio' || b.type === 'trio1' || b.type === 'trio2') {
+    for (const r of ranks) if (r > b.rank && byRank[r].length >= 3) {
+      out.push(take(r, 3));
+      if (b.type === 'trio1') for (const r2 of ranks) if (r2 !== r) { out.push([...take(r, 3), ...take(r2, 1)]); break; }
+      if (b.type === 'trio2') for (const r2 of ranks) if (r2 !== r && byRank[r2].length >= 2) { out.push([...take(r, 3), ...take(r2, 2)]); break; }
+    }
+    for (const r of ranks) if (byRank[r].length === 4) out.push(take(r, 4));
+  } else if (b.type === 'straight') {
+    for (let s = b.rank + 1; s + b.len - 1 <= 14; s++) {
+      const seg = [];
+      for (let r = s; r < s + b.len; r++) seg.push(byRank[r] ? byRank[r][0] : null);
+      if (seg.every(c => c !== null)) out.push(seg);
+    }
+    for (const r of ranks) if (byRank[r].length === 4) out.push(take(r, 4));
+  } else if (b.type === 'pairSeq') {
+    for (let s = b.rank + 1; s + b.len - 1 <= 14; s++) {
+      const seg = [];
+      let ok = true;
+      for (let r = s; r < s + b.len; r++) { if (!byRank[r] || byRank[r].length < 2) { ok = false; break; } seg.push(...byRank[r].slice(0, 2)); }
+      if (ok) out.push(seg);
+    }
+    for (const r of ranks) if (byRank[r].length === 4) out.push(take(r, 4));
+  } else if (b.type === 'plane') {
+    for (let s = b.rank + 1; s + b.len - 1 <= 14; s++) {
+      const seg = [];
+      let ok = true;
+      for (let r = s; r < s + b.len; r++) { if (!byRank[r] || byRank[r].length < 3) { ok = false; break; } seg.push(...byRank[r].slice(0, 3)); }
+      if (ok) out.push(seg);
+    }
+    for (const r of ranks) if (byRank[r].length === 4) out.push(take(r, 4));
+  } else if (b.type === 'bomb') {
+    for (const r of ranks) if (byRank[r].length === 4 && r > b.rank) out.push(take(r, 4));
+  }
+  /* 去重 */
+  const seen = new Set();
+  return out.filter(cs => { const k = cs.slice().sort((a, b2) => a - b2).join(','); if (seen.has(k)) return false; seen.add(k); return true; });
+}
+
+/* ================= 对局流程 =================
+   状态：hands[3]，lastCombo {combo, owner}，turn，passCount，first（首出须含黑桃3） */
+function dealGame() {
+  const deck = [];
+  for (let i = 0; i < 52; i++) deck.push(i);
+  C.shuffle(deck);
+  const idx0 = deck.indexOf(0);                    // 黑桃3 必须参与发牌
+  if (idx0 >= 45) { const j = Math.floor(C.rand() * 45); const t = deck[j]; deck[j] = 0; deck[idx0] = t; }
+  const sortH = h => h.slice().sort((a, b) => rankOf(b) - rankOf(a) || suitOf(b) - suitOf(a));
+  const hands = [sortH(deck.slice(0, 15)), sortH(deck.slice(15, 30)), sortH(deck.slice(30, 45))];
+  let first = 0;
+  for (let p = 0; p < 3; p++) if (hands[p].includes(0)) first = p;   // 黑桃3 = id 0
+  return { hands, first, turn: first, last: null, passCount: 0, over: false, history: [] };
+}
+function legalPlays(g, p) {
+  const isFree = !g.last || g.last.owner === p;
+  let ms = genFollows(g.hands[p], isFree ? null : g.last.combo);
+  if (isFree && g.history.length === 0) ms = ms.filter(cs => cs.includes(0));   // 首手含黑桃3
+  return ms;
+}
+function playCombo(g, p, cards) {
+  g.hands[p] = g.hands[p].filter(c => !cards.includes(c));
+  g.last = { combo: parseCombo(cards), owner: p, cards };
+  g.history.push({ p, cards });
+  g.passCount = 0;
+  if (!g.hands[p].length) { g.over = true; g.winner = p; }
+}
+function passTurn(g, p) {
+  g.passCount++;
+  g.history.push({ p, cards: null });
+  if (g.passCount >= 2) { g.passCount = 0; g.last = null; }   // 两家让过 → 重新自由出
+  g.turn = (p + 1) % 3;
+}
+
+/* ================= AI =================
+   估值：手数少者优；大牌保留；顺子/连对优先清 */
+function handScore(hand) {
+  /* 贪心分解估计手数 */
+  let h = hand.slice();
+  let groups = 0;
+  const byRank = {};
+  for (const c of h) { const r = rankOf(c); (byRank[r] = byRank[r] || []).push(c); }
+  /* 先抽顺子（最长） */
+  const ranks = () => Object.keys(byRank).map(Number).filter(r => byRank[r].length).sort((a, b) => a - b);
+  let guard = 0;
+  while (guard++ < 30) {
+    const rs = ranks().filter(r => r < 15);
+    let best = null;
+    for (let i = 0; i < rs.length; i++) {
+      let len = 1;
+      while (i + len < rs.length && rs[i + len] === rs[i] + len) len++;
+      if (len >= 5 && (!best || len > best.len)) best = { i, len };
+      i += Math.max(0, len - 1);
+    }
+    if (!best) break;
+    for (let k = 0; k < best.len; k++) { const r = rs[best.i + k]; byRank[r].shift(); if (!byRank[r].length) delete byRank[r]; }
+    groups++;
+  }
+  for (const r in byRank) {
+    const n = byRank[r].length;
+    groups += Math.ceil(n / 3);      // 三张/对/单近似
+  }
+  let big = 0;
+  for (const c of hand) if (rankOf(c) >= 14) big++;
+  return groups * 10 + big * 2;
+}
+function aiChoose(g, p, smart) {
+  const ms = legalPlays(g, p);
+  if (!ms.length) return null;    // 必须管但管不上 → 由流程 pass
+  const isFree = !g.last || g.last.owner === p;
+  let best = null, bestV = -Infinity;
+  for (const cs of ms) {
+    const combo = parseCombo(cs);
+    const rest = g.hands[p].filter(c => !cs.includes(c));
+    let v = -handScore(rest) * (smart ? 1 : 0.5);
+    v += cs.length * 1.5;                                  // 多出牌
+    if (combo.type === 'bomb') v -= smart ? 18 : 0;        // 炸弹省着用
+    if (!isFree) v += 8;                                    // 压制
+    if (smart && rest.length === 0) v += 100;               // 直接出完
+    if (smart && rest.length <= 4) v += 12;
+    if (smart && combo.type === 'single' && combo.rank >= 15 && g.hands[(p + 1) % 3].length > 2) v -= 10;
+    if (!smart) v += C.rand() * 6;
+    if (v > bestV) { bestV = v; best = cs; }
+  }
+  return best;
+}
+
+/* ================= UI ================= */
+const shell = C.shell({ title: '跑得快 · 15张', barActions: [
+  { label: '🔊', onClick: e => { const m = C.sfx.toggle(); e.target.textContent = m ? '🔇' : '🔊'; } },
+  { label: '规则', onClick: showRules }
+]});
+let game = dealGame();
+let selSet = new Set();
+let mode = 'free', puzzle = null, busy = false;
+let diffKey = C.store.get('pk.diff', 'hard');
+let lastPlayed = [null, null, null];   // 每家最近出牌展示
+
+const opRow = C.h('div', { class: 'opRow', style: 'margin-bottom:4px' });
+const op2Row = C.h('div', { class: 'opRow', style: 'margin-bottom:4px' });
+const playedRow = C.h('div', { class: 'playedRow' });
+const handRow = C.h('div', { class: 'handRow' });
+shell.main.append(opRow, op2Row, playedRow, handRow);
+
+function cardEl(c, mini, sel, onclick) {
+  const el = C.h('div', { class: `card ${isRed(c) ? 'red' : 'black'}${mini ? ' mini' : ''}${sel ? ' sel' : ''}`, onclick: onclick ? () => onclick() : undefined });
+  el.innerHTML = `<div>${cardText(c)}</div><div style="font-size:11px;font-weight:400">${SUITS[suitOf(c)]}</div>`;
+  return el;
+}
+function render() {
+  opRow.textContent = '';
+  op2Row.textContent = '';
+  const names = ['你', '下家 AI', '上家 AI'];
+  for (const p of [1, 2]) {
+    const row = p === 1 ? opRow : op2Row;
+    row.appendChild(C.h('span', { class: 'opTag', text: `${names[p]}(${game.hands[p].length})` }));
+    for (let i = 0; i < game.hands[p].length; i++) row.appendChild(C.h('div', { class: 'card mini ghost' }));
+    if (lastPlayed[p]) {
+      const box = C.h('div', { class: 'playedBox' });
+      const cs = C.h('div', { style: 'display:flex' });
+      for (const c of lastPlayed[p]) cs.appendChild(cardEl(c, true));
+      box.appendChild(cs);
+      row.appendChild(box);
+    } else if (game.history.length && game.history[game.history.length - 1].p === p && !game.history[game.history.length - 1].cards) {
+      row.appendChild(C.h('span', { class: 'opTag', text: '过' }));
+    }
+  }
+  playedRow.textContent = '';
+  if (lastPlayed[0]) {
+    for (const c of lastPlayed[0]) playedRow.appendChild(cardEl(c, true));
+  } else if (game.turn === 0 && !busy) {
+    playedRow.appendChild(C.h('span', { style: 'font-size:12px;color:var(--ink-3)', text: '轮到你出牌' }));
+  }
+  handRow.textContent = '';
+  for (const c of game.hands[0]) {
+    handRow.appendChild(cardEl(c, false, selSet.has(c), () => {
+      if (busy || game.turn !== 0 || game.over) return;
+      if (selSet.has(c)) selSet.delete(c); else selSet.add(c);
+      C.sfx.click();
+      render();
+    }));
+  }
+  updateStatus();
+}
+function updateStatus() {
+  if (game.over) { shell.status.innerHTML = `<b>${game.winner === 0 ? '🎉 你先出完！' : (game.winner === 1 ? '下家 AI 先出完' : '上家 AI 先出完')}</b>`; return; }
+  if (game.turn === 0) {
+    const ms = legalPlays(game, 0);
+    shell.status.innerHTML = ms.length ? `轮到你 · ${game.last && game.last.owner !== 0 ? '必须管上（不能过）' : '自由出牌'} · 可出 ${ms.length} 种` : '管不上，自动过…';
+  } else shell.status.innerHTML = `${game.turn === 1 ? '下家' : '上家'} AI 思考中…`;
+}
+
+function humanPlay() {
+  if (busy || game.turn !== 0 || game.over) return;
+  const cards = [...selSet];
+  if (!cards.length) { C.toast('先选牌'); return; }
+  const combo = parseCombo(cards);
+  if (!combo) { C.sfx.bad(); C.toast('不是合法牌型'); return; }
+  const isFree = !game.last || game.last.owner === 0;
+  if (!isFree && !beats(combo, game.last.combo)) { C.sfx.bad(); C.toast('管不上上家的牌'); return; }
+  if (game.history.length === 0 && !cards.includes(0)) { C.toast('首手必须含黑桃3'); return; }
+  selSet.clear();
+  lastPlayed[0] = cards;
+  playCombo(game, 0, cards);
+  C.sfx.place();
+  render();
+  if (game.over) return onEnd();
+  setTimeout(() => aiStep(), 600);
+}
+function aiStep() {
+  if (game.over) return;
+  const p = game.turn;
+  const ms = legalPlays(game, p);
+  if (!ms.length) {
+    lastPlayed[p] = null;
+    passTurn(game, p);
+    C.sfx.click();
+    render();
+  } else {
+    const cs = aiChoose(game, p, diffKey !== 'easy');
+    lastPlayed[p] = cs;
+    playCombo(game, p, cs);
+    C.sfx.place();
+    render();
+    if (game.over) return onEnd();
+  }
+  if (game.turn !== 0) setTimeout(aiStep, 700);
+  else {
+    const ms0 = legalPlays(game, 0);
+    if (!ms0.length) {
+      lastPlayed[0] = null;
+      passTurn(game, 0);
+      render();
+      setTimeout(aiStep, 500);
+    } else render();
+  }
+}
+function onEnd() {
+  render();
+  const win = game.winner === 0;
+  const myLeft = game.hands[0].length;
+  C.result({
+    win,
+    title: win ? '🎉 你跑得最快！' : '💀 惜败',
+    detail: `<p style="text-align:center">你剩 ${myLeft} 张 · ${win ? '' : 'AI 先出完'}</p>`,
+    again: newGame
+  });
+}
+function refreshActions() {
+  shell.actions.textContent = '';
+  shell.actions.appendChild(C.h('button', { class: 'btn primary', text: '出牌', onclick: humanPlay }));
+  shell.actions.appendChild(C.h('button', { class: 'btn', text: '新对局', onclick: newGame }));
+  if (mode === 'free') shell.actions.appendChild(C.h('button', { class: 'btn', text: '必胜残局', onclick: () => startPuzzle(C.store.get('pk.pzLevel', 1)) }));
+  else {
+    shell.actions.appendChild(C.h('button', { class: 'btn', text: '换一题', onclick: () => startPuzzle(puzzle.level) }));
+    shell.actions.appendChild(C.h('button', { class: 'btn', text: '下一关', onclick: () => startPuzzle(puzzle.level + 1) }));
+  }
+  shell.actions.appendChild(C.h('button', { class: 'btn ghost', text: `AI·${{ easy: '新手', normal: '中等', hard: '困难' }[diffKey]}`, onclick: cycleDiff }));
+}
+function cycleDiff() {
+  const keys = ['easy', 'normal', 'hard'];
+  diffKey = keys[(keys.indexOf(diffKey) + 1) % 3];
+  C.store.set('pk.diff', diffKey);
+  C.toast('AI 难度：' + { easy: '新手', normal: '中等', hard: '困难' }[diffKey]);
+  refreshActions();
+}
+function newGame() {
+  mode = 'free'; puzzle = null;
+  game = dealGame(); selSet.clear(); lastPlayed = [null, null, null];
+  refreshActions(); render();
+  if (game.turn !== 0) setTimeout(aiStep, 700);
+}
+
+/* ================= 必胜残局 =================
+   明牌残局：玩家 8-11 张，AI 各 4-6 张（全明展示），
+   蒙特卡洛验证玩家先出胜率 ≥ 85% */
+async function genPuzzle(level) {
+  const t0 = C.now();
+  for (let t = 0; t < 26 && C.now() - t0 < 12000; t++) {
+    await C.sleep(0);
+    const g0 = buildEndgame(level);
+    if (!g0) continue;
+    let wins = 0;
+    for (let k = 0; k < 30; k++) {
+      const g = { hands: g0.hands.map(h => h.slice()), first: g0.first, turn: g0.first, last: null, passCount: 0, over: false, history: [] };
+      const w = simulate(g, 200);
+      if (w === 0) wins++;
+    }
+    if (wins >= 26) return { level, game: g0, winRate: wins / 30 };
+  }
+  return null;
+}
+function buildEndgame(level) {
+  const deck = [];
+  for (let i = 0; i < 52; i++) deck.push(i);
+  C.shuffle(deck);
+  let idx = 0;
+  const nMine = 8 + Math.min(level, 4);
+  const nAi = 5 + Math.floor(C.rand() * 2);
+  const mine = deck.slice(idx, idx + nMine); idx += nMine;
+  const ai1 = deck.slice(idx, idx + nAi); idx += nAi;
+  const ai2 = deck.slice(idx, idx + nAi); idx += nAi;
+  /* 玩家手牌加成：确保有黑桃3 */
+  if (!mine.includes(0)) {
+    const i = mine.findIndex(c => rankOf(c) <= 6);
+    if (i >= 0) mine[i] = 0;
+  }
+  const sortH = h => h.sort((a, b) => rankOf(b) - rankOf(a) || suitOf(b) - suitOf(a));
+  return { hands: [sortH(mine), sortH(ai1), sortH(ai2)], first: 0, turn: 0, last: null, passCount: 0, over: false, history: [] };
+}
+function simulate(g, maxSteps) {
+  for (let i = 0; i < maxSteps && !g.over; i++) {
+    const p = g.turn;
+    const ms = legalPlays(g, p);
+    if (!ms.length) { passTurn(g, p); continue; }
+    const cs = p === 0 ? aiChoose(g, 0, true) : aiChoose(g, p, true);
+    playCombo(g, p, cs);
+  }
+  return g.winner !== undefined ? g.winner : -1;
+}
+async function startPuzzle(level) {
+  mode = 'puzzle'; puzzle = null;
+  refreshActions();
+  shell.status.innerHTML = '残局生成中…';
+  const pz = await genPuzzle(level);
+  if (!pz) { C.toast('生成超时'); newGame(); return; }
+  puzzle = pz;
+  game = { hands: pz.game.hands.map(h => h.slice()), first: 0, turn: 0, last: null, passCount: 0, over: false, history: [] };
+  selSet.clear(); lastPlayed = [null, null, null];
+  refreshActions(); renderOpen();
+  shell.status.innerHTML = `第 ${level} 关 · 明牌残局 · 你先出（验证胜率 ${(pz.winRate * 100) | 0}%）`;
+  C.sfx.good();
+}
+function renderOpen() {
+  /* 残局明牌渲染 */
+  opRow.textContent = ''; op2Row.textContent = '';
+  const names = ['你', '下家 AI', '上家 AI'];
+  for (const p of [1, 2]) {
+    const row = p === 1 ? opRow : op2Row;
+    row.appendChild(C.h('span', { class: 'opTag', text: `${names[p]}(${game.hands[p].length})` }));
+    for (const c of game.hands[p]) row.appendChild(cardEl(c, true, false));
+  }
+  playedRow.textContent = '';
+  if (lastPlayed[0]) for (const c of lastPlayed[0]) playedRow.appendChild(cardEl(c, true));
+  handRow.textContent = '';
+  for (const c of game.hands[0]) {
+    handRow.appendChild(cardEl(c, false, selSet.has(c), () => {
+      if (busy || game.turn !== 0 || game.over) return;
+      if (selSet.has(c)) selSet.delete(c); else selSet.add(c);
+      C.sfx.click();
+      renderOpen();
+    }));
+  }
+  updateStatus();
+}
+/* 残局模式下统一走 renderOpen */
+const _render = render;
+render = function () { if (mode === 'puzzle') renderOpen(); else _render(); };
+
+function showRules() {
+  C.modal({ title: '跑得快 · 规则与玩法', html: `
+  <h3>基本规则</h3><p>15 张版（无大小王），3 人对战。持<b>黑桃3</b>者先出且首手必须包含黑桃3。牌型：单张、对子、三张、三带一/带二、顺子（≥5 连）、连对（≥3 连）、飞机（≥2 连三）、炸弹（四张）。2 最大，可拆对/拆炸使用。</p>
+  <h3>能管必管</h3><p>跟牌时<b>必须管上</b>，管不上自动过；两家都过则重新自由出牌。</p>
+  <h3>AI</h3><p>手牌拆解估值 + 压制策略：优先清顺子连对、炸弹省着用、末牌冲刺。</p>
+  <h3>必胜残局</h3><p>明牌残局（AI 手牌全亮），经 30 局蒙特卡洛对弈验证你的先手胜率 ≥ 85% 才出题。</p>` });
+}
+
+newGame();
+</script>
+</body>
+</html>

@@ -1,0 +1,476 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#0a2a25">
+<title>黑白棋 · 终局精算 AI</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230f4038'/%3E%3Ccircle cx='22' cy='32' r='12' fill='%23111'/%3E%3Ccircle cx='42' cy='32' r='12' fill='%23f4efe2'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="assets/style.css">
+<style>
+#boardBox { position: relative; line-height: 0; }
+.score-row { display: flex; gap: 14px; align-items: center; margin-bottom: 6px; font-size: 14px; }
+.sc { display: inline-flex; align-items: center; gap: 5px; }
+.dotB, .dotW { width: 14px; height: 14px; border-radius: 50%; display: inline-block; }
+.dotB { background: radial-gradient(circle at 35% 32%, #666, #000); }
+.dotW { background: radial-gradient(circle at 35% 32%, #fff, #ccc); }
+</style>
+</head>
+<body>
+<script src="assets/common.js"></script>
+<script>
+'use strict';
+/* ================= 黑白棋引擎 =================
+   黑=1 白=2（玩家黑先）。翻转规则标准。 */
+const MATE = 1000000;
+const DIRS8 = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]];
+
+function newState() {
+  const bd = new Int8Array(64);
+  bd[27] = 2; bd[28] = 1; bd[35] = 1; bd[36] = 2;
+  return { bd, turn: 1 };   // turn: 1黑 2白
+}
+function flipsFor(bd, p, color) {
+  if (bd[p] !== 0) return null;
+  const x = p & 7, y = p >> 3, oppC = 3 - color, out = [];
+  for (const [dx, dy] of DIRS8) {
+    const line = [];
+    let nx = x + dx, ny = y + dy;
+    while (nx >= 0 && nx < 8 && ny >= 0 && ny < 8 && bd[ny * 8 + nx] === oppC) { line.push(ny * 8 + nx); nx += dx; ny += dy; }
+    if (line.length && nx >= 0 && nx < 8 && ny >= 0 && ny < 8 && bd[ny * 8 + nx] === color) out.push(...line);
+  }
+  return out.length ? out : null;
+}
+function genMoves(s, color) {
+  color = color || s.turn;
+  const mv = [];
+  for (let p = 0; p < 64; p++) {
+    const f = flipsFor(s.bd, p, color);
+    if (f) mv.push({ p, flips: f });
+  }
+  return mv;
+}
+function applyMove(s, m) {
+  s.bd[m.p] = s.turn;
+  for (const f of m.flips) s.bd[f] = s.turn;
+  s.turn = 3 - s.turn;
+  return s;
+}
+function undoMove(s, m) {
+  s.bd[m.p] = 0;
+  const mine = 3 - s.turn;      // 落子方（已切换）
+  for (const f of m.flips) s.bd[f] = 3 - mine;
+  s.turn = mine;
+  return s;
+}
+function overFn(s) {
+  /* 双方均无棋 → 终局（pass 由流程处理） */
+  return null;   // 黑白棋终局在流程里判断
+}
+function countOf(bd, c) { let n = 0; for (let i = 0; i < 64; i++) if (bd[i] === c) n++; return n; }
+
+/* 位置权重表（角最贵，X/C 位危险） */
+const W = (() => {
+  const t = new Int16Array(64);
+  const base = [
+    [120, -20, 20, 5, 5, 20, -20, 120],
+    [-20, -40, -5, -5, -5, -5, -40, -20],
+    [20, -5, 15, 3, 3, 15, -5, 20],
+    [5, -5, 3, 3, 3, 3, -5, 5]
+  ];
+  for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) {
+    t[y * 8 + x] = base[Math.min(y, 7 - y)][Math.min(x, 7 - x)];
+  }
+  return t;
+})();
+
+function evaluate(s) {
+  const bd = s.bd, me = s.turn, op = 3 - me;
+  let pos = 0;
+  for (let p = 0; p < 64; p++) {
+    if (bd[p] === me) pos += W[p];
+    else if (bd[p] === op) pos -= W[p];
+  }
+  const myMob = genMoves(s, me).length, opMob = genMoves(s, op).length;
+  const mob = (myMob - opMob) * 14;
+  const empties = countOf(bd, 0);
+  let diff = 0;
+  if (empties <= 20) diff = (countOf(bd, me) - countOf(bd, op)) * 4;
+  return pos + mob + diff;
+}
+function orderMoves(s, ms) {
+  for (const m of ms) m.o = W[m.p] + m.flips.length * 2;
+  ms.sort((a, b) => b.o - a.o);
+  return ms;
+}
+
+const LEVELS = {
+  easy:   { label: '新手', depth: 1, timeMs: 100, noise: 60 },
+  normal: { label: '中等', depth: 4, timeMs: 300 },
+  hard:   { label: '困难', depth: 6, timeMs: 700 },
+  master: { label: '大师', depth: 8, timeMs: 1200, endgame: true }
+};
+function makeSearch(state, opt) {
+  return C.search({
+    root: state,
+    moves: s => {
+      const ms = genMoves(s, s.turn);
+      if (!ms.length) {
+        /* 无棋 pass（对手也无棋则终局） */
+        const oppMs = genMoves(s, 3 - s.turn);
+        if (oppMs.length) return [{ p: -1, flips: [], pass: 1 }];
+        return [];
+      }
+      return ms;
+    },
+    apply: (s, m) => {
+      if (m.pass) { s.turn = 3 - s.turn; return; }
+      applyMove(s, m);
+    },
+    undo: (s, m) => {
+      if (m.pass) { s.turn = 3 - s.turn; return; }
+      undoMove(s, m);
+    },
+    evaluate, over: overFn, noMoves: 'eval',
+    order: orderMoves,
+    maxDepth: opt.depth || 4, timeMs: opt.timeMs || 500, noise: opt.noise || 0,
+    clone: s => ({ bd: s.bd.slice(), turn: s.turn }),
+    fastRoot: false
+  });
+}
+/* 终局完全解（剩余空格 ≤ emptyCap）：返回黑白差（黑视角） */
+function solveEnd(bd, turn, alpha, beta, empties) {
+  if (empties === 0) return countOf(bd, 1) - countOf(bd, 2);
+  const ms = genMoves({ bd, turn }, turn);
+  if (!ms.length) {
+    const oppMs = genMoves({ bd, turn: 3 - turn }, 3 - turn);
+    if (!oppMs.length) return countOf(bd, 1) - countOf(bd, 2);
+    return solveEnd(bd, 3 - turn, alpha, beta, empties);
+  }
+  const maximizing = turn === 1;
+  orderMoves(null, ms);
+  let best = maximizing ? -Infinity : Infinity;
+  for (const m of ms) {
+    const bd2 = bd.slice();
+    bd2[m.p] = turn;
+    for (const f of m.flips) bd2[f] = turn;
+    const v = solveEnd(bd2, 3 - turn, alpha, beta, empties - 1);
+    if (maximizing) { if (v > best) best = v; if (best > alpha) alpha = best; }
+    else { if (v < best) best = v; if (best < beta) beta = best; }
+    if (alpha >= beta) break;
+  }
+  return best;
+}
+
+/* ================= UI ================= */
+const shell = C.shell({ title: '黑白棋', barActions: [
+  { label: '🔊', onClick: e => { const m = C.sfx.toggle(); e.target.textContent = m ? '🔇' : '🔊'; } },
+  { label: '规则', onClick: showRules }
+]});
+let state = newState();
+let hist = [];
+let mode = 'free', puzzle = null, busy = false, gameOver = false;
+let diffKey = C.store.get('rv.diff', 'hard');
+let SQ = 40, BS = 320;
+const scoreRow = C.h('div', { class: 'score-row' });
+scoreRow.innerHTML = '<span class="sc"><span class="dotB"></span><b id="scB">2</b></span><span class="sc"><span class="dotW"></span><b id="scW">2</b></span><span id="turnHint" style="color:var(--ink-3);font-size:12px"></span>';
+const boardBox = C.h('div', { id: 'boardBox' });
+const canvas = C.h('canvas', { class: 'board' });
+boardBox.appendChild(canvas);
+shell.main.append(scoreRow, boardBox);
+
+function layout() {
+  BS = Math.max(260, Math.min(window.innerWidth - 24, window.innerHeight - 230, 420));
+  SQ = BS / 8;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+  canvas.width = BS * dpr; canvas.height = BS * dpr;
+  canvas.style.width = canvas.style.height = BS + 'px';
+  canvas.getContext('2d').setTransform(dpr, 0, 0, dpr, 0, 0);
+  draw();
+}
+window.addEventListener('resize', layout);
+
+function draw() {
+  const ctx = canvas.getContext('2d');
+  for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) {
+    ctx.fillStyle = (x + y) % 2 ? '#3d7a3f' : '#468a48';
+    ctx.fillRect(x * SQ, y * SQ, SQ, SQ);
+  }
+  /* 合法点提示 */
+  if (!busy && !gameOver && state.turn === 1) {
+    ctx.fillStyle = 'rgba(255,255,255,.35)';
+    for (const m of genMoves(state, 1)) {
+      ctx.beginPath();
+      ctx.arc((m.p & 7) * SQ + SQ / 2, (m.p >> 3) * SQ + SQ / 2, SQ * .12, 0, 7);
+      ctx.fill();
+    }
+  }
+  /* 最后一手 */
+  if (hist.length && hist[hist.length - 1].p >= 0) {
+    const p = hist[hist.length - 1].p;
+    ctx.strokeStyle = 'rgba(240,198,116,.9)'; ctx.lineWidth = 2.5;
+    ctx.strokeRect((p & 7) * SQ + 2, (p >> 3) * SQ + 2, SQ - 4, SQ - 4);
+  }
+  for (let p = 0; p < 64; p++) {
+    if (!state.bd[p]) continue;
+    const x = (p & 7) * SQ + SQ / 2, y = (p >> 3) * SQ + SQ / 2;
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,.4)'; ctx.shadowBlur = 3; ctx.shadowOffsetY = 2;
+    const gg = ctx.createRadialGradient(x - SQ * .12, y - SQ * .14, 2, x, y, SQ * .42);
+    if (state.bd[p] === 1) { gg.addColorStop(0, '#666'); gg.addColorStop(1, '#050505'); }
+    else { gg.addColorStop(0, '#fff'); gg.addColorStop(1, '#c8c2b2'); }
+    ctx.fillStyle = gg;
+    ctx.beginPath(); ctx.arc(x, y, SQ * .4, 0, 7); ctx.fill();
+    ctx.restore();
+  }
+  document.getElementById('scB').textContent = countOf(state.bd, 1);
+  document.getElementById('scW').textContent = countOf(state.bd, 2);
+  document.getElementById('turnHint').textContent = gameOver ? '终局' : (state.turn === 1 ? '你（黑）行棋' : 'AI（白）行棋');
+}
+
+canvas.addEventListener('pointerdown', e => {
+  if (busy || gameOver || state.turn !== 1) return;
+  const pos = C.evPos(e, canvas);
+  const gx = Math.floor(pos.x / SQ), gy = Math.floor(pos.y / SQ);
+  if (gx < 0 || gx > 7 || gy < 0 || gy > 7) return;
+  const p = gy * 8 + gx;
+  const f = flipsFor(state.bd, p, 1);
+  if (!f) { C.toast('这里不能落子'); return; }
+  const m = { p, flips: f };
+  applyMove(state, m); hist.push(m);
+  C.sfx.place();
+  afterMove();
+});
+
+function setStatus(html) { shell.status.innerHTML = html; }
+function afterMove() {
+  draw();
+  if (mode === 'puzzle' && state.turn === 2) {
+    /* 残局验证：终局解算黑是否仍最优 */
+    const empties = countOf(state.bd, 0);
+    if (empties <= 13) {
+      const d = solveEnd(state.bd.slice(), 1, -Infinity, Infinity, countOf(state.bd, 0) - 0);
+      if (d <= 0) {
+        setStatus('<span class="lose">终局解算：这步之后已不能取胜</span>');
+        C.sfx.bad();
+        C.modal({ title: '⚠️ 正解已失', html: '<p>终局精算显示黑棋已无法获胜。黑白棋终局每一手都唯一重要。</p>', actions: [
+          { label: '再来一次', primary: true, onClick: () => startPuzzle(puzzle.level) },
+          { label: '看正解', onClick: () => showSolution() }
+        ]});
+        gameOver = true;
+        return;
+      }
+    }
+  }
+  flow();
+}
+function flow() {
+  /* 无棋方自动 pass；双方无棋 → 终局 */
+  const myMs = genMoves(state, state.turn);
+  if (!myMs.length) {
+    const oppMs = genMoves(state, 3 - state.turn);
+    if (!oppMs.length) return onEnd();
+    state.turn = 3 - state.turn;
+    setStatus(state.turn === 1 ? 'AI 无棋可走，轮你连走' : '你无棋可走，AI 连走');
+  }
+  if (state.turn === 1) { setStatus('轮到你（黑）'); draw(); return; }
+  aiTurn();
+}
+function aiTurn() {
+  busy = true;
+  setStatus('AI <span class="thinking">思考中<div class="dots"></div></span>');
+  draw();
+  setTimeout(() => {
+    const lv = LEVELS[diffKey];
+    const empties = countOf(state.bd, 0);
+    let m;
+    if (lv.endgame && empties <= 13) {
+      /* 终局完全精算 */
+      const ms = genMoves(state, 2);
+      let best = null, bestV = Infinity;
+      for (const cand of ms) {
+        const bd2 = state.bd.slice();
+        bd2[cand.p] = 2;
+        for (const f of cand.flips) bd2[f] = 2;
+        const v = solveEnd(bd2, 1, -Infinity, Infinity, empties - 1);
+        if (v < bestV) { bestV = v; best = cand; }
+      }
+      m = best;
+      setStatus(`AI 终局精算 · 预期黑白差 ${bestV}`);
+    } else {
+      const res = makeSearch(state, lv);
+      m = res.move;
+    }
+    busy = false;
+    if (!m) { state.turn = 1; draw(); return; }
+    applyMove(state, m); hist.push(m);
+    C.sfx.place();
+    afterMove();
+  }, 80);
+}
+function onEnd() {
+  gameOver = true;
+  draw();
+  const b = countOf(state.bd, 1), w = countOf(state.bd, 2);
+  const humanWin = b > w;
+  setStatus(`终局：黑 ${b} : 白 ${w}`);
+  C.result({ win: humanWin, title: humanWin ? '🎉 黑棋胜' : b === w ? '🤝 平局' : '💀 白棋胜', detail: `<p style="text-align:center">黑 ${b} : 白 ${w}</p>`, again: newGame });
+}
+
+function refreshActions() {
+  shell.actions.textContent = '';
+  if (mode === 'free') {
+    shell.actions.appendChild(C.h('button', { class: 'btn primary', text: '新对局', onclick: newGame }));
+    shell.actions.appendChild(C.h('button', { class: 'btn', text: '终局残局', onclick: () => startPuzzle(C.store.get('rv.pzLevel', 1)) }));
+  } else {
+    shell.actions.appendChild(C.h('button', { class: 'btn primary', text: '换一题', onclick: () => startPuzzle(puzzle.level) }));
+    shell.actions.appendChild(C.h('button', { class: 'btn', text: '下一关', onclick: () => startPuzzle(puzzle.level + 1) }));
+    shell.actions.appendChild(C.h('button', { class: 'btn', text: '正解', onclick: showSolution }));
+    shell.actions.appendChild(C.h('button', { class: 'btn ghost', text: '自由对局', onclick: newGame }));
+  }
+  shell.actions.appendChild(C.h('button', { class: 'btn ghost', text: `难度·${LEVELS[diffKey].label}`, onclick: cycleDiff }));
+  shell.actions.appendChild(C.h('button', { class: 'btn ghost', text: '悔棋', onclick: () => {
+    if (busy || !hist.length) return;
+    if (mode === 'puzzle') { C.toast('残局模式不支持悔棋'); return; }
+    let n = 2;
+    while (n-- && hist.length) { const m = hist.pop(); if (m.pass) { state.turn = 3 - state.turn; } else undoMove(state, m); }
+    gameOver = false;
+    draw();
+  } }));
+}
+function cycleDiff() {
+  const keys = Object.keys(LEVELS);
+  diffKey = keys[(keys.indexOf(diffKey) + 1) % keys.length];
+  C.store.set('rv.diff', diffKey);
+  C.toast('AI 难度：' + LEVELS[diffKey].label);
+  refreshActions();
+}
+function newGame() {
+  mode = 'free'; puzzle = null;
+  state = newState(); hist = []; gameOver = false;
+  refreshActions(); draw();
+  setStatus('你执黑先行 · 夹住对方棋子即可翻转');
+}
+
+/* ================= 终局残局生成 =================
+   自对弈至剩 9-13 空 → 终局解算黑胜且根唯一 → 出题 */
+async function genPuzzle(level) {
+  const t0 = C.now();
+  const wantEmpty = Math.max(9, 13 - level);
+  for (let t = 0; t < 40 && C.now() - t0 < 12000; t++) {
+    await C.sleep(0);
+    const st = selfPlayTo(wantEmpty);
+    if (!st) continue;
+    const empties = countOf(st.bd, 0);
+    if (st.turn !== 1) continue;
+    const final = solveEnd(st.bd.slice(), 1, -Infinity, Infinity, empties);
+    if (final < 2) continue;                        // 黑须净胜 2 子以上
+    /* 唯一性：逐手解算 */
+    const ms = genMoves(st, 1);
+    let good = 0, sol = null;
+    for (const m of ms) {
+      const bd2 = st.bd.slice();
+      bd2[m.p] = 1;
+      for (const f of m.flips) bd2[f] = 1;
+      const v = solveEnd(bd2, 2, -Infinity, Infinity, empties - 1);
+      if (v >= 1) { good++; if (!sol || v > sol.v) sol = { m, v }; }
+    }
+    if (good === 1 || (good === 0 && ms.length === 1)) {
+      return { level, st, margin: final, solution: extractLine(st) };
+    }
+  }
+  return null;
+}
+function selfPlayTo(wantEmpty) {
+  const st = newState();
+  let guard = 0;
+  while (countOf(st.bd, 0) > wantEmpty && guard++ < 80) {
+    const ms = genMoves(st, st.turn);
+    if (!ms.length) {
+      const opp = genMoves(st, 3 - st.turn);
+      if (!opp.length) return null;
+      st.turn = 3 - st.turn;
+      continue;
+    }
+    /* 带噪声的中强对弈 */
+    orderMoves(null, ms);
+    const pick = C.rand() < 0.7 ? ms[0] : ms[Math.floor(C.rand() * ms.length)];
+    applyMove(st, pick);
+  }
+  if (countOf(st.bd, 0) !== wantEmpty) return null;
+  /* 保证轮黑 */
+  if (st.turn !== 1) {
+    if (genMoves(st, 1).length === 0) return null;
+    st.turn = 1;   // 近似：直接设为黑先（空格少时影响极小）
+  }
+  return st;
+}
+function extractLine(st) {
+  const s2 = { bd: st.bd.slice(), turn: st.turn };
+  const seq = [];
+  for (let i = 0; i < 20 && countOf(s2.bd, 0) > 0; i++) {
+    const ms = genMoves(s2, s2.turn);
+    if (!ms.length) {
+      const opp = genMoves(s2, 3 - s2.turn);
+      if (!opp.length) break;
+      s2.turn = 3 - s2.turn;
+      continue;
+    }
+    /* 双方终局最优 */
+    let best = null, bestV = s2.turn === 1 ? -Infinity : Infinity;
+    const empties = countOf(s2.bd, 0);
+    for (const m of ms) {
+      const bd2 = s2.bd.slice();
+      bd2[m.p] = s2.turn;
+      for (const f of m.flips) bd2[f] = s2.turn;
+      const v = solveEnd(bd2, 3 - s2.turn, -Infinity, Infinity, empties - 1);
+      if (s2.turn === 1 ? v > bestV : v < bestV) { bestV = v; best = m; }
+    }
+    seq.push(best.p);
+    applyMove(s2, best);
+  }
+  return seq;
+}
+async function startPuzzle(level) {
+  mode = 'puzzle'; puzzle = null;
+  refreshActions();
+  setStatus('<span class="thinking">终局残局解算中<div class="dots"></div></span>');
+  const pz = await genPuzzle(level);
+  if (!pz) { C.toast('生成超时，请重试'); newGame(); return; }
+  puzzle = pz;
+  state = { bd: pz.st.bd.slice(), turn: 1 };
+  hist = []; gameOver = false;
+  refreshActions(); draw();
+  const empties = countOf(state.bd, 0);
+  setStatus(`第 ${level} 关 · 黑先，剩 ${empties} 空 · 终局须净胜（解算优势 ${pz.margin} 子）`);
+  C.sfx.good();
+}
+function showSolution() {
+  if (!puzzle || !puzzle.solution || !puzzle.solution.length) { C.toast('暂无正解数据'); return; }
+  state = { bd: puzzle.st.bd.slice(), turn: 1 };
+  hist = []; gameOver = false;
+  let i = 0;
+  const step = () => {
+    if (i >= puzzle.solution.length) { setStatus('正解演示完毕'); C.sfx.win(); return; }
+    const p = puzzle.solution[i++];
+    const f = flipsFor(state.bd, p, state.turn);
+    if (!f) { state.turn = 3 - state.turn; setTimeout(step, 300); return; }
+    const m = { p, flips: f };
+    applyMove(state, m); hist.push(m);
+    draw(); C.sfx.place();
+    setTimeout(step, 560);
+  };
+  step();
+}
+function showRules() {
+  C.modal({ title: '黑白棋 · 规则与玩法', html: `
+  <h3>规则</h3><p>你执黑先行。落子必须<b>夹住</b>至少一枚对方棋子（直线方向），被夹棋子全部翻转为己方颜色。无处可落时轮空；双方均无处可落时终局，<b>棋子多者胜</b>。</p>
+  <h3>AI</h3><p>位置权重（角位最贵、星位危险）+ 行动力评估 + α-β 搜索；剩 13 空以内切换<b>终局完全精算</b>（大师难度），一步不苟。</p>
+  <h3>终局残局</h3><p>程序自对弈至残局并经完全解算验证<b>黑先可净胜且多数唯一解</b>。每一步都由终局引擎实时复核，走错立即判定。</p>` });
+}
+
+layout();
+newGame();
+</script>
+</body>
+</html>

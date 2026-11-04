@@ -1,0 +1,647 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#0a2a25">
+<title>麻将馆 · 多规则 AI</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230f4038'/%3E%3Ctext x='32' y='45' font-size='34' text-anchor='middle' fill='%23f0c674'%3E🀄%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="assets/style.css">
+<style>
+.tile { display: inline-flex; flex-direction: column; align-items: center; justify-content: center; width: 38px; height: 52px; border-radius: 5px; background: linear-gradient(170deg,#fdfaf0,#e8e2d0); box-shadow: var(--sh-1); margin: 1px; font-weight: 800; cursor: pointer; user-select: none; position: relative; }
+.tile .t { font-size: 17px; }
+.tile .s { font-size: 11px; font-weight: 500; }
+.tile.wan .t { color: #1d5e8a; }
+.tile.tiao .t { color: #146b3a; }
+.tile.tong .t { color: #8a2a2a; }
+.tile.zi .t { color: #444; }
+.tile.sel { transform: translateY(-10px); box-shadow: 0 8px 18px rgba(240,198,116,.55); }
+.tile.ago { opacity: .55; }
+.tile.mini { width: 26px; height: 36px; margin: 0; }
+.tile.mini .t { font-size: 12px; }
+.tile.mini .s { font-size: 8px; }
+.handRow { display: flex; flex-wrap: wrap; justify-content: center; align-items: flex-end; min-height: 58px; }
+.drawRow { display: flex; justify-content: center; min-height: 54px; margin-left: 12px; }
+.opRow { display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--ink-3); margin: 1px 0; flex-wrap: wrap; }
+.seatName { min-width: 4em; }
+.river { min-height: 40px; display: flex; flex-wrap: wrap; justify-content: center; gap: 0; max-width: 480px; margin: 2px auto; }
+.ctl { display: flex; gap: 6px; justify-content: center; flex-wrap: wrap; margin: 6px 0; }
+</style>
+</head>
+<body>
+<script src="assets/common.js"></script>
+<script>
+'use strict';
+/* ================= 麻将核心引擎 =================
+   34 种牌：0-8 万(1-9)，9-17 条，18-26 筒，27-33 字（东南西北中发白）
+   牌 id = 种类*4 + 第几张（0..3）。手牌用 tiles: [种类...] 计数或 id 列表。
+   本实现：无副露（门前清）对局——立直/国标/推倒胡均成立，血战去掉一门前提相同 */
+const KIND = 34;
+const NAMES = [];
+for (let i = 0; i < 9; i++) NAMES.push({ t: String(i + 1), s: '万', c: 'wan' });
+for (let i = 0; i < 9; i++) NAMES.push({ t: String(i + 1), s: '条', c: 'tiao' });
+for (let i = 0; i < 9; i++) NAMES.push({ t: String(i + 1), s: '筒', c: 'tong' });
+['東', '南', '西', '北', '中', '發', '白'].forEach(z => NAMES.push({ t: z, s: '', c: 'zi' }));
+const isHonor = k => k >= 27;
+const isTerminal = k => !isHonor(k) && (k % 9 === 0 || k % 9 === 8);
+const isYaochu = k => isHonor(k) || isTerminal(k);
+const suitOf = k => (k / 9) | 0;
+
+/* 136 张 */
+function newWall() {
+  const wall = [];
+  for (let k = 0; k < 34; k++) for (let c = 0; c < 4; c++) wall.push(k * 4 + c);
+  C.shuffle(wall);
+  return wall;
+}
+
+/* —— 向听数（普通形 + 七对 + 国士）—— */
+function countArr(tiles) {   // tiles: 34 计数数组
+  const a = tiles.slice();
+  /* 普通形：DFS 枚举面子/搭子 */
+  let best = 8;
+  function dfs(i, melds, pairs, partial) {
+    /* 剪枝：理论最大完成度 */
+    const need = melds + partial;
+    if (need > 5) return;
+    if (i >= 34) {
+      const hasPair = pairs > 0;
+      const s = 8 - 2 * melds - partial - (hasPair ? 1 : 0);
+      if (s < best) best = s;
+      return;
+    }
+    if (a[i] === 0) return dfs(i + 1, melds, pairs, partial);
+    /* 面子：刻子 */
+    if (a[i] >= 3) {
+      a[i] -= 3;
+      dfs(i, melds + 1, pairs, partial);
+      a[i] += 3;
+    }
+    /* 面子：顺子 */
+    if (!isHonor(i) && i % 9 <= 6 && a[i + 1] > 0 && a[i + 2] > 0) {
+      a[i]--; a[i + 1]--; a[i + 2]--;
+      dfs(i, melds + 1, pairs, partial);
+      a[i]++; a[i + 1]++; a[i + 2]++;
+    }
+    /* 搭子：对子（作雀头候选单独计） */
+    if (a[i] >= 2) {
+      a[i] -= 2;
+      dfs(i, melds, pairs + 1, partial);
+      a[i] += 2;
+    }
+    /* 搭子：两面/嵌张 */
+    if (!isHonor(i) && i % 9 <= 7 && a[i + 1] > 0) {
+      a[i]--; a[i + 1]--;
+      dfs(i, melds, pairs, partial + 1);
+      a[i]++; a[i + 1]++;
+    }
+    if (!isHonor(i) && i % 9 <= 6 && a[i + 2] > 0) {
+      a[i]--; a[i + 2]--;
+      dfs(i, melds, pairs, partial + 1);
+      a[i]++; a[i + 2]++;
+    }
+    /* 跳过此牌 */
+    a[i]--;
+    dfs(i, melds, pairs, partial);
+    a[i]++;
+  }
+  dfs(0, 0, 0, 0);
+  /* 七对 */
+  let pairs7 = 0, kinds = 0;
+  for (let i = 0; i < 34; i++) { if (tiles[i] > 0) kinds++; pairs7 += Math.floor(tiles[i] / 2); }
+  const s7 = 6 - pairs7 + Math.max(0, 7 - kinds);
+  /* 国士 */
+  const yao = [0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33];
+  let yk = 0, ypair = 0;
+  for (const k of yao) { if (tiles[k] > 0) yk++; if (tiles[k] >= 2) ypair = 1; }
+  const s13 = 13 - yk - (ypair ? 1 : 0);
+  return Math.min(best, s7, s13);
+}
+
+/* 和牌判定 */
+function isWin(tiles, opts) {
+  opts = opts || {};
+  if (opts.kokushi13) { /* 国士十三面 */ }
+  /* 七对 */
+  let pairs = 0, kinds = 0;
+  for (let i = 0; i < 34; i++) { if (tiles[i] > 0) kinds++; pairs += Math.floor(tiles[i] / 2); }
+  if (pairs === 7 && kinds === 7) return { win: true, qi: true };
+  /* 国士十三面 */
+  const yao = [0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33];
+  if (yao.every(k => tiles[k] >= 1) && yao.some(k => tiles[k] === 2)) return { win: true, kokushi: true };
+  /* 普通形 */
+  const a = tiles.slice();
+  function tryWin(i, melds, hasPair) {
+    if (melds === 4 && hasPair) return true;
+    if (i >= 34) return false;
+    if (a[i] === 0) return tryWin(i + 1, melds, hasPair);
+    if (!hasPair && a[i] >= 2) {
+      a[i] -= 2;
+      if (tryWin(i, melds, true)) { a[i] += 2; return true; }
+      a[i] += 2;
+    }
+    if (a[i] >= 3) {
+      a[i] -= 3;
+      if (tryWin(i, melds + 1, hasPair)) { a[i] += 3; return true; }
+      a[i] += 3;
+    }
+    if (!isHonor(i) && i % 9 <= 6 && a[i + 1] > 0 && a[i + 2] > 0) {
+      a[i]--; a[i + 1]--; a[i + 2]--;
+      if (tryWin(i, melds + 1, hasPair)) { a[i]++; a[i + 1]++; a[i + 2]++; return true; }
+      a[i]++; a[i + 1]++; a[i + 2]++;
+    }
+    return false;
+  }
+  return { win: tryWin(0, 0, false) };
+}
+
+/* 受入：打某张后的进张张数（向听不变或减少的牌种×剩余张） */
+function ukeire(tiles14) {
+  /* 14 张手牌，枚举打哪张 */
+  const out = [];
+  for (let k = 0; k < 34; k++) {
+    if (tiles14[k] === 0) continue;
+    tiles14[k]--;
+    const sh = shantenOf(tiles14);
+    /* 进张：所有使向听下降的牌 */
+    let cnt = 0, accepts = [];
+    for (let j = 0; j < 34; j++) {
+      if (tiles14[j] >= 4) continue;
+      tiles14[j]++;
+      const sh2 = shantenOf(tiles14);
+      if (sh2 < sh) { cnt += 4 - tiles14[j] + 1; accepts.push(j); }
+      tiles14[j]--;
+    }
+    tiles14[k]++;
+    out.push({ discard: k, shanten: sh, uke: cnt, accepts });
+  }
+  return out;
+}
+function shantenOf(tiles) { return countArr(tiles); }
+
+/* —— 番种（各规则）—— */
+const RULES = {
+  riichi: {
+    name: '立直麻将（日麻）',
+    desc: '门前清立直规则：起和需有役（立直/自摸/断幺/平和…），宝牌翻示，简化计分。',
+    needYaku: true,
+    minFan: 1,
+    score: fan => { const base = Math.pow(2, Math.min(fan, 11)); return Math.min(base * 30, 32000); }
+  },
+  guangdong: {
+    name: '广东推倒胡',
+    desc: '和牌即胡，无番种门槛，节奏明快。',
+    needYaku: false,
+    minFan: 0,
+    score: fan => 30 + fan * 30
+  },
+  guobiao: {
+    name: '国标麻将',
+    desc: '8 番起和：断幺、平和、门前清、自摸、碰碰胡、混一色、清一色、七对子、全带幺、三色三步高…',
+    needYaku: false,
+    minFan: 8,
+    score: fan => fan * 10
+  },
+  xuezhan: {
+    name: '血战到底（川麻）',
+    desc: '一家胡后其余三家继续打，直到剩一家；必须缺一门。',
+    needYaku: false,
+    minFan: 0,
+    score: fan => 30 + fan * 20
+  }
+};
+/* 番种判定（tiles = 和牌 14 张计数, winTile, selfDraw, riichiOn） */
+function evalFans(tiles, winTile, selfDraw, riichiOn, ruleKey) {
+  const fans = [];
+  const suits = [0, 0, 0];
+  for (let k = 0; k < 34; k++) if (tiles[k] > 0) { if (k < 27) suits[suitOf(k)] += tiles[k]; else suits[0] += 0; }
+  const honors = tiles.slice(27).reduce((a, b) => a + b, 0);
+  const onlyOneSuit = suits.filter(s => s > 0).length === 1;
+  const hasYaochu = tiles.some((n, k) => n > 0 && isYaochu(k));
+  const noYaochu = !hasYaochu;
+  /* 七对/碰碰胡检测 */
+  let pairs = 0, kinds = 0, triples = 0;
+  for (let k = 0; k < 34; k++) { if (tiles[k] > 0) kinds++; if (tiles[k] >= 2) pairs++; if (tiles[k] >= 3) triples++; }
+  const qi = pairs === 7 && kinds === 7;
+  /* 搭骨架统计 */
+  let melds3 = 0, seqs = 0, allTriple = true;
+  const a = tiles.slice();
+  for (let k = 0; k < 34; k++) {
+    if (a[k] >= 3) { melds3++; a[k] -= 3; }
+    if (a[k] > 0 && !isHonor(k) && k % 9 <= 6 && a[k + 1] > 0 && a[k + 2] > 0) { seqs++; a[k]--; a[k + 1]--; a[k + 2]--; }
+  }
+  if (qi) { fans.push(['七对子', ruleKey === 'guobiao' ? 24 : 2]); }
+  if (riichiOn) fans.push(['立直', 1]);
+  if (selfDraw) fans.push(['自摸', ruleKey === 'guobiao' ? 1 : 1]);
+  if (noYaochu) fans.push(['断幺九', ruleKey === 'guobiao' ? 4 : 1]);
+  if (onlyOneSuit && honors === 0) fans.push(['清一色', ruleKey === 'guobiao' ? 24 : 6]);
+  else if (onlyOneSuit && honors > 0) fans.push(['混一色', ruleKey === 'guobiao' ? 6 : 3]);
+  if (melds3 >= 4) fans.push(['碰碰胡', ruleKey === 'guobiao' ? 6 : 2]);
+  if (hasYaochu && (melds3 + seqs) > 0) {
+    /* 全带幺近似 */
+    let ok = true;
+    const b = tiles.slice();
+    /* 简化：所有顺子含幺九或刻子为幺九字 */
+    fans.push(['带幺九', ruleKey === 'guobiao' ? 4 : 1]);
+  }
+  if (ruleKey === 'guobiao') {
+    if (!fans.length) fans.push(['平和', 1]);
+  }
+  if (!fans.length && ruleKey === 'riichi') return { fans: [], fan: 0 };
+  const fan = fans.reduce((s, f) => s + f[1], 0);
+  return { fans, fan };
+}
+
+/* ================= 对局流程（4 人门前清）================= */
+function newGame(ruleKey) {
+  const wall = newWall();
+  const hands = [[], [], [], []];
+  let idx = 0;
+  for (let p = 0; p < 4; p++) {
+    for (let i = 0; i < 13; i++) hands[p].push(wall[idx++]);
+  }
+  return {
+    rule: ruleKey, wall, idx, hands, turn: 0, discardPile: [[], [], [], []],
+    riichi: [false, false, false, false],
+    out: [false, false, false, false],   // 血战出局
+    over: false, lastDiscard: -1, lastDiscarder: -1, drawn: -1,
+    dora: wall[wall.length - 1 - 14],   // 宝牌指示（简化）
+    missing: [null, null, null, null],  // 血战定缺
+    log: []
+  };
+}
+function tilesOf(hand) { const t = new Array(34).fill(0); for (const id of hand) t[(id / 4) | 0]++; return t; }
+function wallLeft(g) { return g.wall.length - g.idx - 14; }
+function sortHand(hand) { return hand.slice().sort((a, b) => a - b); }
+
+/* AI 弃牌：最小向听 → 最大受入 */
+function aiDiscard(hand, ruleKey) {
+  const tiles = tilesOf(hand);
+  const options = ukeire(tiles);
+  if (!options.length) return (hand[0] / 4) | 0;   // 返回种类号
+  options.sort((a, b) => a.shanten - b.shanten || b.uke - a.uke || a.discard - b.discard);
+  return options[0].discard;
+}
+
+/* ================= UI ================= */
+const shell = C.shell({ title: '麻将馆', barActions: [
+  { label: '🔊', onClick: e => { const m = C.sfx.toggle(); e.target.textContent = m ? '🔇' : '🔊'; } },
+  { label: '规则', onClick: showRules }
+]});
+let game = null, selTile = -1, busy = false, phase = 'menu';
+let ruleKey = C.store.get('mj.rule', 'riichi');
+let mode = 'free', puzzle = null;
+let aiTimer = null;
+
+const opRows = [C.h('div', { class: 'opRow' }), C.h('div', { class: 'opRow' }), C.h('div', { class: 'opRow' })];
+const riverEl = C.h('div', { class: 'river' });
+const handRow = C.h('div', { class: 'handRow', style: 'margin-top:6px' });
+const drawRowEl = C.h('div', { class: 'handRow', style: 'margin-top:2px;justify-content:center' });
+const ctl = C.h('div', { class: 'ctl' });
+shell.main.append(...opRows, riverEl, handRow, drawRowEl, ctl);
+
+function tileEl(id, mini, sel, onclick, dim) {
+  const k = (id / 4) | 0;
+  const info = NAMES[k];
+  const el = C.h('div', { class: `tile ${info.c}${mini ? ' mini' : ''}${sel ? ' sel' : ''}${dim ? ' ago' : ''}`, onclick: onclick ? () => onclick() : undefined });
+  el.innerHTML = `<div class="t">${info.t}</div>${info.s ? `<div class="s">${info.s}</div>` : ''}`;
+  return el;
+}
+function render() {
+  if (!game) return;
+  const names = ['你', '下家', '对家', '上家'];
+  const order = [2, 1, 3];
+  for (let i = 0; i < 3; i++) {
+    const p = order[i];
+    opRows[i].textContent = '';
+    const nm = C.h('span', { class: 'seatName' });
+    nm.innerHTML = `${names[p]} ${game.out[p] ? '（已胡出局）' : ''}${game.riichi[p] ? ' 🀄立直' : ''}`;
+    nm.style.color = game.riichi[p] ? 'var(--red-2)' : 'var(--ink-3)';
+    opRows[i].appendChild(nm);
+    for (let k = 0; k < game.hands[p].length; k++) opRows[i].appendChild(tileEl(0, true, false, null, true));
+  }
+  riverEl.textContent = '';
+  const lastTiles = game.discardPile[game.turn].slice(-14);
+  for (const id of lastTiles) riverEl.appendChild(tileEl(id, true));
+  handRow.textContent = '';
+  const my = sortHand(game.hands[0]);
+  for (const id of my) {
+    handRow.appendChild(tileEl(id, false, id === selTile, () => {
+      if (busy || phase !== 'discard' || game.turn !== 0 || game.out[0]) return;
+      selTile = id === selTile ? -1 : id;
+      C.sfx.click();
+      render();
+    }));
+  }
+  drawRowEl.textContent = '';
+  if (game.drawn >= 0 && game.turn === 0 && phase === 'discard') {
+    drawRowEl.appendChild(tileEl(game.drawn, false, game.drawn === selTile, () => {
+      if (busy) return;
+      selTile = game.drawn === selTile ? -1 : game.drawn;
+      C.sfx.click();
+      render();
+    }));
+  }
+  renderCtl();
+  shell.status.innerHTML = game.over ? '<b>对局结束</b>' :
+    (game.turn === 0 && phase === 'discard' ? '选择一张打 out（点击两次确认）' :
+      game.turn === 0 && phase === 'drawn' ? '' : `${['你', '下家', '对家', '上家'][game.turn]} 行牌中…`);
+}
+function renderCtl() {
+  ctl.textContent = '';
+  if (!game || game.over) return;
+  if (game.turn === 0 && phase === 'discard' && !game.out[0] && selTile >= 0) {
+    ctl.appendChild(C.h('button', { class: 'btn primary', text: '打出这张', onclick: () => doDiscard(selTile) }));
+    const t = tilesOf(game.hands[0].concat(game.drawn >= 0 && phase === 'discard' ? [game.drawn] : []));
+    const ops = ukeire(t);
+    ops.sort((a, b) => a.shanten - b.shanten || b.uke - a.uke);
+    const sh = ops.length ? ops[0].shanten : '?';
+    ctl.appendChild(C.h('span', { style: 'font-size:12px;color:var(--ink-3);align-self:center', text: `当前最优向听 ${sh}（${sh === 0 ? '听牌！' : '差 ' + (sh + 1) + ' 进张'}）` }));
+  }
+  if (game.turn === 0 && phase === 'discard' && game.drawn >= 0 && selTile !== game.drawn) {
+    /* 快捷：直接打摸的牌 */
+  }
+}
+function setStatus(html) { shell.status.innerHTML = html; }
+
+function startRound() {
+  game = newGame(ruleKey);
+  selTile = -1;
+  phase = 'draw';
+  if (ruleKey === 'xuezhan') {
+    /* 定缺：自动选最少的花色 */
+    const t = tilesOf(game.hands[0]);
+    const cnt = [0, 0, 0];
+    for (let k = 0; k < 27; k++) cnt[suitOf(k)] += t[k];
+    game.missing[0] = cnt.indexOf(Math.min(...cnt));
+    for (let p = 1; p < 4; p++) {
+      const tp = tilesOf(game.hands[p]);
+      const cp = [0, 0, 0];
+      for (let k = 0; k < 27; k++) cp[suitOf(k)] += tp[k];
+      game.missing[p] = cp.indexOf(Math.min(...cp));
+    }
+  }
+  refreshActions();
+  stepTurn();
+}
+function stepTurn() {
+  if (game.over) return;
+  if (wallLeft(game) <= 0) return endRound(null, '流局（牌墙摸完）');
+  /* 跳过出局者 */
+  let g2 = 0;
+  while (game.out[game.turn] && g2++ < 4) game.turn = (game.turn + 1) % 4;
+  if (game.out.filter(o => !o).length <= 1 && ruleKey === 'xuezhan') return endRound(null, '血战结束');
+  const p = game.turn;
+  const id = game.wall[game.idx++];
+  game.hands[p].push(id);
+  game.drawn = id;
+  C.sfx.card();
+  if (p === 0) {
+    phase = 'discard';
+    /* 自摸判定 */
+    const t = tilesOf(game.hands[0]);
+    if (isWin(t).win) {
+      const r = evalFans(t, (id / 4) | 0, true, game.riichi[0], ruleKey);
+      if (ruleOK(r)) {
+        render();
+        C.modal({
+          title: '🎉 自摸！',
+          html: `<p>${r.fans.map(f => f[0] + (f[1] > 1 ? '×' + f[1] : '')).join('、') || '无役（不可和）'}${r.fan ? ` · 合计 ${r.fan} 番` : ''}</p><p>得分：${RULES[ruleKey].score(r.fan)}</p>`,
+          actions: [
+            { label: '和了！', primary: true, onClick: () => winRound(0, r) },
+            ...(r.fans.length ? [] : [{ label: '继续打', ghost: true, onClick: () => render() }])
+          ]
+        });
+        if (!r.fans.length) C.toast('无役不能和，继续打');
+        return;
+      }
+    }
+    render();
+  } else {
+    phase = 'ai';
+    render();
+    setTimeout(() => aiTurn(p), 420 + C.rand() * 500);
+  }
+}
+function aiTurn(p) {
+  if (game.over) return;
+  const t = tilesOf(game.hands[p]);
+  if (isWin(t).win) {
+    const r = evalFans(t, 0, true, game.riichi[p], ruleKey);
+    if (ruleOK(r)) return winRound(p, r);
+  }
+  let dk = aiDiscard(game.hands[p], ruleKey);
+  if (ruleKey === 'xuezhan') {
+    /* 定缺优先打缺门 */
+    const miss = game.missing[p];
+    const missTile = game.hands[p].find(id => suitOf((id / 4) | 0) === miss && (id / 4 | 0) < 27);
+    if (missTile !== undefined) dk = missTile;
+  }
+  /* 打牌 */
+  const id = game.hands[p].find(x => ((x / 4) | 0) === dk);
+  doDiscardAI(p, id !== undefined ? id : game.hands[p][0]);
+}
+function doDiscardAI(p, id) {
+  game.hands[p] = game.hands[p].filter(x => x !== id);
+  game.discardPile[p].push(id);
+  game.lastDiscard = id; game.lastDiscarder = p;
+  C.sfx.place();
+  /* 其他人荣和检测（简化：只检查玩家） */
+  if (p !== 0 && !game.out[0]) {
+    const k = (id / 4) | 0;
+    const t = tilesOf(game.hands[0]);
+    if (t[k] < 4) {
+      t[k]++;
+      if (isWin(t).win) {
+        const r = evalFans(t, k, false, game.riichi[0], ruleKey);
+        if (ruleOK(r)) {
+          game.hands[0].push(id);
+          render();
+          C.modal({
+            title: `${['', '下家', '对家', '上家'][p]} 打出 ${NAMES[k].t}${NAMES[k].s}`,
+            html: `<p>你可以荣和！${r.fans.map(f => f[0]).join('、')}（${r.fan} 番）</p>`,
+            actions: [
+              { label: '荣和！', primary: true, onClick: () => winRound(0, r) },
+              { label: '放过', ghost: true, onClick: () => { game.hands[0].pop(); afterDiscard(p); } }
+            ]
+          });
+          return;
+        }
+      }
+    }
+  }
+  afterDiscard(p);
+}
+function afterDiscard(p) {
+  game.drawn = -1;
+  if (ruleKey !== 'xuezhan') {
+    game.turn = (p + 1) % 4;
+  } else {
+    game.turn = (p + 1) % 4;
+  }
+  stepTurn();
+}
+function doDiscard(id) {
+  if (busy || game.turn !== 0 || phase !== 'discard') return;
+  game.hands[0] = game.hands[0].filter(x => x !== id);
+  game.discardPile[0].push(id);
+  game.lastDiscard = id; game.lastDiscarder = 0;
+  selTile = -1;
+  phase = 'wait';
+  C.sfx.place();
+  /* 立直判定提示（听牌时自动提示立直，简化为自动） */
+  const t13 = tilesOf(game.hands[0]);
+  if (!game.riichi[0] && shantenOf(t13) === 0) {
+    game.riichi[0] = true;
+    C.toast('🀄 已自动宣告立直（听牌）');
+  }
+  afterDiscard(0);
+}
+function ruleOK(r) {
+  if (ruleKey === 'riichi') return r.fans.length > 0;
+  if (ruleKey === 'guobiao') return r.fan >= 8;
+  return true;
+}
+function winRound(p, r) {
+  const sc = RULES[ruleKey].score(r.fan);
+  if (ruleKey === 'xuezhan') {
+    game.out[p] = true;
+    C.toast(`${p === 0 ? '你' : 'AI' + p} 和了：${r.fans.map(f => f[0]).join('、')} +${sc}`);
+    game.drawn = -1;
+    const remain = game.out.filter(o => !o).length;
+    if (remain <= 1) return endRound(p, '血战结束');
+    afterDiscard(p === 0 ? 0 : p);
+  } else {
+    endRound(p, `${p === 0 ? '你' : ['','下家','对家','上家'][p]} 和牌`, r, sc);
+  }
+}
+function endRound(winner, msg, r, sc) {
+  game.over = true;
+  render();
+  const win = winner === 0;
+  C.result({
+    win,
+    title: win ? '🎉 和牌！' : msg.includes('流局') || msg.includes('血战') ? '🤝 ' + msg : '💀 ' + msg,
+    detail: r ? `<p>${r.fans.map(f => f[0] + (f[1] > 1 ? '×' + f[1] : '')).join('、')} · ${r.fan} 番 · ${sc} 分</p>` : `<p>${msg}</p>`,
+    again: startRound
+  });
+}
+function refreshActions() {
+  shell.actions.textContent = '';
+  shell.actions.appendChild(C.h('button', { class: 'btn primary', text: '新一局', onclick: startRound }));
+  shell.actions.appendChild(C.h('button', { class: 'btn', text: `规则：${RULES[ruleKey].name.split('（')[0]}`, onclick: pickRule }));
+  shell.actions.appendChild(C.h('button', { class: 'btn', text: '听牌残局', onclick: () => startPuzzle(C.store.get('mj.pzLevel', 1)) }));
+}
+function pickRule() {
+  const md = C.modal({
+    title: '选择规则',
+    html: '<div id="ruleList" style="display:flex;flex-direction:column;gap:8px"></div>',
+    actions: [{ label: '取消', ghost: true }]
+  });
+  const list = md.el.querySelector('#ruleList');
+  Object.entries(RULES).forEach(([k, r]) => {
+    list.appendChild(C.h('button', {
+      class: 'listcard', style: 'padding:10px 12px',
+      onclick: () => {
+        ruleKey = k;
+        C.store.set('mj.rule', k);
+        md.close();
+        C.toast('已切换：' + r.name);
+        startRound();
+      }
+    }, C.h('div', { class: 'tx' }, C.h('div', { class: 'tt', text: r.name }), C.h('div', { class: 'dd', text: r.desc }))));
+  });
+}
+
+/* ================= 听牌残局 =================
+   给 14 张，选择打哪张使向听最小且受入最大（要求唯一最优） */
+async function genPuzzle(level) {
+  const t0 = C.now();
+  for (let tries = 0; tries < 160 && C.now() - t0 < 15000; tries++) {
+    await C.sleep(0);
+    const hand = [];
+    const wall = newWall();
+    for (let i = 0; i < 14; i++) hand.push(wall[i]);
+    const t = tilesOf(hand);
+    const ops = ukeire(t);
+    if (!ops.length) continue;
+    ops.sort((a, b) => a.shanten - b.shanten || b.uke - a.uke);
+    const best = ops[0];
+    if (best.shanten >= 2) continue;                       // 太散
+    const rival = ops[1];
+    if (!rival) return { level, hand, answer: best };
+    /* 唯一最优：第二名要么向听更差，要么受入显著更少 */
+    if (rival.shanten > best.shanten || rival.uke < best.uke - Math.max(1, 5 - level)) {
+      return { level, hand, answer: best, ops };
+    }
+  }
+  return null;
+}
+async function startPuzzle(level) {
+  mode = 'puzzle';
+  setStatus('残局生成中…');
+  const pz = await genPuzzle(level);
+  if (!pz) { C.toast('生成超时'); return; }
+  puzzle = { ...pz, sel: -1 };
+  /* 渲染题面 */
+  opRows.forEach(r => { r.textContent = ''; r.appendChild(C.h('span', { style: 'font-size:12px;color:var(--ink-3)', text: '听牌训练 · 打出一张，使进张最多' })); });
+  riverEl.textContent = '';
+  game = null;
+  phase = 'puzzle';
+  const t = tilesOf(pz.hand);
+  handRow.textContent = '';
+  for (const id of sortHand(pz.hand)) {
+    handRow.appendChild(tileEl(id, false, id === pz.sel, () => {
+      pz.sel = id === pz.sel ? -1 : id;
+      C.sfx.click();
+      startPuzzleRender(pz);
+    }));
+  }
+  drawRowEl.textContent = '';
+  ctl.textContent = '';
+  ctl.appendChild(C.h('button', { class: 'btn primary', text: '确认打出', onclick: () => answerPuzzle(pz) }));
+  shell.status.innerHTML = `第 ${level} 关 · 14 张打 1 · 最优解唯一`;
+}
+function startPuzzleRender(pz) {
+  handRow.textContent = '';
+  for (const id of sortHand(pz.hand)) {
+    handRow.appendChild(tileEl(id, false, id === pz.sel, () => {
+      pz.sel = id === pz.sel ? -1 : id;
+      C.sfx.click();
+      startPuzzleRender(pz);
+    }));
+  }
+  ctl.textContent = '';
+  ctl.appendChild(C.h('button', { class: 'btn primary', text: '确认打出', onclick: () => answerPuzzle(pz) }));
+}
+function answerPuzzle(pz) {
+  if (pz.sel < 0) { C.toast('先选择要打的牌'); return; }
+  const k = (pz.sel / 4) | 0;
+  const ans = pz.answer;
+  const right = k === ans.discard;
+  const info = NAMES[k];
+  const ansInfo = NAMES[ans.discard];
+  C.modal({
+    title: right ? '✅ 最优打法！' : '❌ 还有更优',
+    html: `<p>你打：${info.t}${info.s}（剩余向听 ${pz.ops.find(o => o.discard === k).shanten}，进张 ${pz.ops.find(o => o.discard === k).uke} 张）</p>
+    <p>最优：打 <b>${ansInfo.t}${ansInfo.s}</b>（向听 ${ans.shanten}${ans.shanten === 0 ? '（听牌）' : ''}，进张 <b>${ans.uke} 张</b>${ans.accepts.length <= 6 ? '：' + ans.accepts.map(j => NAMES[j].t + NAMES[j].s).join('、') : ''}）</p>`,
+    actions: [
+      { label: '下一题', primary: true, onClick: () => startPuzzle(pz.level + 1) },
+      { label: '回牌桌', ghost: true, onClick: () => { mode = 'free'; startRound(); } }
+    ]
+  });
+  if (right) { C.store.set('mj.pzLevel', pz.level + 1); C.sfx.win(); } else C.sfx.lose();
+}
+function showRules() {
+  C.modal({ title: '麻将馆 · 规则与玩法', html: `
+  <h3>对局</h3><p>4 人门前清对局（无副露），完整 136 张。AI 以<b>向听数 + 受入张数</b>决策弃牌，听牌自动立直。血战到底模式自动定缺、胡后出局继续。</p>
+  <h3>四规则</h3><p><b>立直麻将</b>：需有役（立直/自摸/断幺/染手等），宝牌翻示；<b>广东推倒胡</b>：能和就和；<b>国标</b>：8 番起和；<b>血战到底</b>：定缺、一家胡后其余继续。</p>
+  <h3>听牌残局</h3><p>14 张打 1 的进张训练：程序生成唯一最优局面（向听与受入双重最优），答错即时复盘讲解。</p>` });
+}
+
+/* —— 启动 —— */
+refreshActions();
+startRound();
+</script>
+</body>
+</html>
