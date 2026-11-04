@@ -316,15 +316,25 @@ function uciToMove(s, uci) {
   return null;
 }
 async function bookQuery(s) {
+  const fen = encodeURIComponent(toFEN(s));
+  const urls = [
+    '/api/cdb?game=xiangqi&action=queryall&board=' + fen + '&json=1',
+    'https://www.chessdb.cn/chessdb.php?action=queryall&board=' + fen + '&json=1'
+  ];
+  let data = null;
+  for (const u of urls) {
+    try {
+      const ctrl = new AbortController();
+      const to = setTimeout(() => ctrl.abort(), 2400);
+      const r = await fetch(u, { signal: ctrl.signal });
+      clearTimeout(to);
+      if (!r.ok) continue;
+      const d = await r.json();
+      if (d && d.status === 'ok') { data = d; break; }
+    } catch { /* 尝试下一级 */ }
+  }
   try {
-    const fen = encodeURIComponent(toFEN(s));
-    const ctrl = new AbortController();
-    const to = setTimeout(() => ctrl.abort(), 2600);
-    const r = await fetch('/api/cdb?game=xiangqi&action=queryall&board=' + fen + '&json=1', { signal: ctrl.signal });
-    clearTimeout(to);
-    if (!r.ok) return null;
-    const data = await r.json();
-    if (!data || data.status !== 'ok' || !Array.isArray(data.moves) || !data.moves.length) return null;
+    if (!data || !Array.isArray(data.moves) || !data.moves.length) return null;
     let best = null;
     for (const mv of data.moves) {
       const legal = uciToMove(s, mv.uci);

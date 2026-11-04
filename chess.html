@@ -354,17 +354,27 @@ function uciToMove(s, uci) {
   }
   return null;
 }
-/* 查询开局库：返回 { move, score, winrate } 或 null（离线/超时/库无此局面自动回退引擎） */
+/* 查询开局库（三级回退）：本站 /api/cdb 代理 → chessdb.cn 直连（支持 CORS）→ 本地引擎 */
 async function bookQuery(s, plies) {
+  const fen = encodeURIComponent(toFEN(s, plies));
+  const urls = [
+    '/api/cdb?game=chess&action=queryall&board=' + fen + '&json=1',
+    'https://www.chessdb.cn/cdb.php?action=queryall&board=' + fen + '&json=1'
+  ];
+  let data = null;
+  for (const u of urls) {
+    try {
+      const ctrl = new AbortController();
+      const to = setTimeout(() => ctrl.abort(), 2400);
+      const r = await fetch(u, { signal: ctrl.signal });
+      clearTimeout(to);
+      if (!r.ok) continue;
+      const d = await r.json();
+      if (d && d.status === 'ok') { data = d; break; }
+    } catch { /* 尝试下一级 */ }
+  }
   try {
-    const fen = encodeURIComponent(toFEN(s, plies));
-    const ctrl = new AbortController();
-    const to = setTimeout(() => ctrl.abort(), 2600);
-    const r = await fetch('/api/cdb?game=chess&action=queryall&board=' + fen + '&json=1', { signal: ctrl.signal });
-    clearTimeout(to);
-    if (!r.ok) return null;
-    const data = await r.json();
-    if (!data || data.status !== 'ok' || !Array.isArray(data.moves) || !data.moves.length) return null;
+    if (!data || !Array.isArray(data.moves) || !data.moves.length) return null;
     let best = null;
     for (const mv of data.moves) {
       const legal = uciToMove(s, mv.uci);
