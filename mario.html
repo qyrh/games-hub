@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#0a2a25">
+<title>冒险小子 · 平台跳跃</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230f4038'/%3E%3Ctext x='32' y='45' font-size='34' text-anchor='middle'%3E🍄%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="assets/style.css">
+<style>
+#padRow { display: flex; gap: 10px; justify-content: center; margin-top: 8px; user-select: none; }
+.pk { min-width: 56px; height: 52px; border-radius: 12px; font-size: 20px; font-weight: 700; color: var(--ink); border: 1px solid var(--line); background: rgba(255,255,255,.06); display: flex; align-items: center; justify-content: center; touch-action: none; }
+.pk:active { background: rgba(240,198,116,.25); }
+</style>
+</head>
+<body>
+<script src="assets/common.js"></script>
+<script>
+'use strict';
+/* ================= 冒险小子（平台跳跃 mini，逻辑可测） =================
+   关卡字符串：#砖 ?问号(金币) P玩家 G敌人 F旗 C金币 |水管(渲染装饰)
+   物理单位：格 TILE=36 */
+const TILE = 36;
+var LEVELS = [
+  [
+    "                                                    ",
+    "                                                    ",
+    "                                                    ",
+    "          C C        #?#        C C                 ",
+    "                              ####          C  F    ",
+    "        ##        G                     ######      ",
+    "                  ###      G                        ",
+    "   P        C            ####        G               ",
+    "###########   ##################   ##################",
+    "###########   ##################   ##################"
+  ],
+  [
+    "                                                     ",
+    "                                                     ",
+    "        C                    C C                     ",
+    "       ###      G           #####      G        F     ",
+    "                          #                           ",
+    "   P       ##    ##   ##       ##   ##          #     ",
+    "                                              ##     ",
+    "##   ##   ####################   ##   ##   ##########",
+    "##   ##   ####################   ##   ##   ##########"
+  ],
+  [
+    "                                                       ",
+    "            C C          ?  ?         C C              ",
+    "           #####        ######        #####     F       ",
+    "  P                                                    ",
+    "      G          G           G              ##          ",
+    "###    ###   ###     ###   ###    ###   ################",
+    "###    ###   ###     ###   ###    ###   ################"
+  ]
+];
+/* 解析关卡 → 平台/实体 */
+function parseLevel(rows) {
+  const solids = [];
+  const coins = [], enemies = [], qmarks = [];
+  let player = { x: 2, y: 2 }, flag = null;
+  const H2 = rows.length, W2 = Math.max(...rows.map(r => r.length));
+  for (let y = 0; y < H2; y++) {
+    for (let x = 0; x < rows[y].length; x++) {
+      const ch = rows[y][x];
+      if (ch === '#') solids.push({ x, y, w: 1, h: 1 });
+      else if (ch === '?') qmarks.push({ x, y, got: false });
+      else if (ch === 'C') coins.push({ x, y, got: false });
+      else if (ch === 'G') enemies.push({ x, y, dir: -1, alive: true });
+      else if (ch === 'P') player = { x, y };
+      else if (ch === 'F') flag = { x, y };
+    }
+  }
+  return { solids, coins, qmarks, enemies, player, flag, w: W2, h: H2 };
+}
+/* AABat 碰撞：实体 vs 实心格 */
+function rectHit(a, b) {
+  return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+}
+
+/* ================= UI ================= */
+const shell = C.shell({ title: '冒险小子', barActions: [
+  { label: '🔊', onClick: e => { const m = C.sfx.toggle(); e.target.textContent = m ? '🔇' : '🔊'; } },
+  { label: '玩法', onClick: () => C.modal({ title: '冒险小子 · 玩法', html: '<p>←→ 移动，↑/空格 跳跃（可踩死敌人）。吃金币与 ? 块，到达 <b>🚩</b> 过关。共 3 关，坠落或碰敌人掉命（3 命）。</p><p>手机用屏幕按钮。</p>' }) }
+]});
+const VW = 13.5, VH = 9;   /* 视口格数 */
+let lvIndex = C.store.get('mario.lv', 0), lv, p, lives = 3, coinsGot = 0, over = false, won = false;
+let camX = 0;
+const keys = { left: false, right: false, jump: false };
+window.addEventListener('keydown', e => {
+  if (['ArrowLeft', 'a', 'A'].includes(e.key)) keys.left = true;
+  if (['ArrowRight', 'd', 'D'].includes(e.key)) keys.right = true;
+  if (['ArrowUp', 'w', 'W', ' '].includes(e.key)) { e.preventDefault(); keys.jump = true; }
+});
+window.addEventListener('keyup', e => {
+  if (['ArrowLeft', 'a', 'A'].includes(e.key)) keys.left = false;
+  if (['ArrowRight', 'd', 'D'].includes(e.key)) keys.right = false;
+  if (['ArrowUp', 'w', 'W', ' '].includes(e.key)) keys.jump = false;
+});
+const canvas = C.h('canvas', { class: 'board' });
+shell.main.appendChild(canvas);
+let CW = 360, CH = 240, SCALE2 = 1;
+function layout() {
+  CW = Math.min(window.innerWidth - 24, 470);
+  SCALE2 = CW / (VW * TILE);
+  CH = VH * TILE * SCALE2;
+  const dpr = Math.min(devicePixelRatio || 1, 2.5);
+  canvas.width = CW * dpr; canvas.height = CH * dpr;
+  canvas.style.width = CW + 'px'; canvas.style.height = CH + 'px';
+  canvas.getContext('2d').setTransform(dpr * SCALE2, 0, 0, dpr * SCALE2, 0, 0);
+}
+window.addEventListener('resize', () => { const vw = innerWidth, vh = innerHeight; if (vw === (window.__lvw||0) && Math.abs(vh-(window.__lvh||0))<140) return; window.__lvw=vw; window.__lvh=vh; layout(); });
+function setStatus(html) { shell.status.innerHTML = html; }
+function loadLevel(i) {
+  lvIndex = i;
+  lv = parseLevel(LEVELS[i]);
+  p = { x: lv.player.x, y: lv.player.y - 0.9, w: 0.72, h: 0.92, vx: 0, vy: 0, onGround: false, face: 1, anim: 0, dead: 0 };
+  camX = 0;
+  over = false;
+  refreshActions();
+  setStatus(`第 ${i + 1}/${LEVELS.length} 关 · 🪙${coinsGot} · ❤${lives}`);
+}
+function solidsNear(x, y) {
+  const out = [];
+  for (const s of lv.solids) if (Math.abs(s.x - x) < 4 && Math.abs(s.y - y) < 5) out.push(s);
+  return out;
+}
+function die() {
+  lives--;
+  C.sfx.lose();
+  if (lives <= 0) {
+    over = true; won = false;
+    C.result({ win: false, title: '💀 命尽', detail: `<p>到达第 ${lvIndex + 1} 关 · 金币 ${coinsGot}</p>`, again: () => { lives = 3; coinsGot = 0; loadLevel(0); } });
+    return;
+  }
+  loadLevel(lvIndex);
+}
+function step(dt) {
+  if (over) return;
+  if (p.dead > 0) { p.dead -= dt; if (p.dead <= 0) die(); return; }
+  const ACC = 22, MAXV = 8.4, JUMP = 15.2, GRAV = 42;
+  if (keys.left) { p.vx -= ACC * dt; p.face = -1; }
+  if (keys.right) { p.vx += ACC * dt; p.face = 1; }
+  p.vx = Math.max(-MAXV, Math.min(MAXV, p.vx));
+  if (!keys.left && !keys.right) p.vx *= Math.pow(0.0008, dt);
+  if (keys.jump && p.onGround) { p.vy = -JUMP; p.onGround = false; C.sfx.click(); }
+  p.vy += GRAV * dt;
+  /* X 轴 */
+  p.x += p.vx * dt;
+  for (const s of solidsNear(p.x, p.y)) {
+    if (rectHit(p, s)) {
+      if (p.vx > 0) p.x = s.x - p.w;
+      else if (p.vx < 0) p.x = s.x + s.w;
+      p.vx = 0;
+    }
+  }
+  /* Y 轴 */
+  p.y += p.vy * dt;
+  p.onGround = false;
+  for (const s of solidsNear(p.x, p.y)) {
+    if (rectHit(p, s)) {
+      if (p.vy > 0) { p.y = s.y - p.h; p.vy = 0; p.onGround = true; }
+      else if (p.vy < 0) {
+        p.y = s.y + s.h; p.vy = 1;
+        /* 顶 ? 块出金币 */
+        for (const q of lv.qmarks) {
+          if (!q.got && Math.abs(q.x - s.x) < 0.5 && Math.abs(q.y - s.y) < 0.5) {
+            q.got = true; coinsGot += 3; C.sfx.good();
+          }
+        }
+      }
+    }
+  }
+  if (p.y > lv.h + 2) return die();
+  /* 金币 */
+  for (const c of lv.coins) {
+    if (!c.got && rectHit(p, { x: c.x + 0.15, y: c.y + 0.15, w: 0.7, h: 0.7 })) {
+      c.got = true; coinsGot++;
+      C.sfx.place();
+    }
+  }
+  /* 敌人 */
+  for (const e of lv.enemies) {
+    if (!e.alive) continue;
+    e.x += e.dir * 2.4 * dt;
+    /* 巡逻：前方无地或撞墙转向 */
+    const ahead = { x: e.x + (e.dir < 0 ? -0.1 : 1), y: e.y + 1, w: 0.1, h: 0.1 };
+    const groundAhead = lv.solids.some(s => rectHit(ahead, s));
+    const wallAhead = solidsNear(e.x, e.y).some(s => rectHit({ x: e.x + (e.dir < 0 ? -0.2 : 1), y: e.y, w: 0.2, h: 0.8 }, s));
+    if (!groundAhead || wallAhead) e.dir *= -1;
+    const eb = { x: e.x + 0.1, y: e.y + 0.15, w: 0.8, h: 0.8 };
+    if (rectHit(p, eb)) {
+      if (p.vy > 3 && p.y + p.h - eb.y < 0.5) {   /* 踩死 */
+        e.alive = false; p.vy = -9; coinsGot += 2;
+        C.sfx.capture();
+      } else {
+        p.dead = 0.01;
+        return;
+      }
+    }
+  }
+  /* 旗 */
+  if (lv.flag && rectHit(p, { x: lv.flag.x, y: lv.flag.y - 1, w: 1, h: 2 })) {
+    C.sfx.win();
+    if (lvIndex + 1 < LEVELS.length) {
+      C.store.set('mario.lv', lvIndex + 1);
+      over = true;
+      C.result({ win: true, title: `🚩 第 ${lvIndex + 1} 关过！`, detail: `<p>金币 ${coinsGot} · ❤${lives}</p>`, again: () => loadLevel(lvIndex + 1), againLabel: '下一关' });
+    } else {
+      over = true; won = true;
+      C.store.set('mario.lv', 0);
+      C.result({ win: true, title: '🏆 全关通关！', detail: `<p>最终金币 ${coinsGot} · ❤${lives}</p>`, again: () => { lives = 3; coinsGot = 0; loadLevel(0); } });
+    }
+  }
+  /* 相机 */
+  const target = p.x - VW / 2.5;
+  camX = Math.max(0, Math.min(lv.w - VW, target));
+  setStatus(`第 ${lvIndex + 1}/${LEVELS.length} 关 · 🪙${coinsGot} · ❤${lives}`);
+}
+function draw() {
+  const ctx = canvas.getContext('2d');
+  const g = ctx.createLinearGradient(0, 0, 0, VH * TILE);
+  g.addColorStop(0, '#4a9ecf'); g.addColorStop(1, '#a8d8ea');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, VW * TILE, VH * TILE);
+  /* 云 */
+  ctx.fillStyle = 'rgba(255,255,255,.85)';
+  for (let i = 0; i < 5; i++) {
+    const cx = ((i * 190 - camX * TILE * 0.4) % (VW * TILE + 200) + VW * TILE + 200) % (VW * TILE + 200) - 100;
+    ctx.beginPath(); ctx.arc(cx, 40 + (i % 3) * 26, 16, 0, 7); ctx.arc(cx + 18, 44 + (i % 3) * 26, 12, 0, 7); ctx.arc(cx - 16, 46 + (i % 3) * 26, 11, 0, 7); ctx.fill();
+  }
+  ctx.save();
+  ctx.translate(-camX * TILE, 0);
+  /* 实心砖 */
+  for (const s of lv.solids) {
+    if (s.x * TILE < camX * TILE - TILE || s.x * TILE > (camX + VW) * TILE) continue;
+    const gg = ctx.createLinearGradient(s.x * TILE, s.y * TILE, s.x * TILE, (s.y + 1) * TILE);
+    gg.addColorStop(0, '#c96f3a'); gg.addColorStop(1, '#8f4a22');
+    ctx.fillStyle = gg;
+    ctx.fillRect(s.x * TILE, s.y * TILE, TILE, TILE);
+    ctx.fillStyle = 'rgba(0,0,0,.22)';
+    ctx.fillRect(s.x * TILE, s.y * TILE + TILE - 4, TILE, 4);
+    ctx.fillStyle = 'rgba(255,255,255,.15)';
+    ctx.fillRect(s.x * TILE, s.y * TILE, TILE, 4);
+  }
+  /* ? 块 */
+  for (const q of lv.qmarks) {
+    ctx.fillStyle = q.got ? '#7a6a2a' : '#e8b93a';
+    ctx.fillRect(q.x * TILE + 2, q.y * TILE + 2, TILE - 4, TILE - 4);
+    if (!q.got) {
+      ctx.fillStyle = '#5d4310';
+      ctx.font = `bold ${TILE * 0.55}px sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.fillText('?', q.x * TILE + TILE / 2, q.y * TILE + TILE * 0.7);
+    }
+  }
+  /* 金币 */
+  for (const c of lv.coins) {
+    if (c.got) continue;
+    ctx.fillStyle = '#f2d74c';
+    ctx.beginPath();
+    ctx.ellipse(c.x * TILE + TILE / 2, c.y * TILE + TILE / 2, TILE * 0.24, TILE * 0.32, 0, 0, 7);
+    ctx.fill();
+    ctx.strokeStyle = '#a98a1e'; ctx.lineWidth = 2; ctx.stroke();
+  }
+  /* 旗 */
+  if (lv.flag) {
+    ctx.fillStyle = '#d9d9d9';
+    ctx.fillRect(lv.flag.x * TILE + TILE / 2 - 3, (lv.flag.y - 1) * TILE, 6, TILE * 2);
+    ctx.fillStyle = '#e5484d';
+    ctx.beginPath();
+    ctx.moveTo(lv.flag.x * TILE + TILE / 2 + 3, (lv.flag.y - 1) * TILE);
+    ctx.lineTo(lv.flag.x * TILE + TILE / 2 + 34, (lv.flag.y - 1) * TILE + 12);
+    ctx.lineTo(lv.flag.x * TILE + TILE / 2 + 3, (lv.flag.y - 1) * TILE + 24);
+    ctx.fill();
+  }
+  /* 敌人（栗子怪） */
+  for (const e of lv.enemies) {
+    if (!e.alive) continue;
+    ctx.font = `${TILE * 0.7}px "Segoe UI Emoji", sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.fillText('🌰', e.x * TILE + TILE / 2, e.y * TILE + TILE * 0.9);
+  }
+  /* 玩家 */
+  ctx.font = `${TILE * 0.85}px "Segoe UI Emoji", sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.save();
+  ctx.translate(p.x * TILE + p.w * TILE / 2, p.y * TILE + p.h * TILE / 2 + TILE * 0.1);
+  if (p.face < 0) ctx.scale(-1, 1);
+  ctx.fillText(p.dead > 0 ? '😵' : (p.onGround ? '🧑‍🌾' : '🏃'), 0, 0);
+  ctx.restore();
+  ctx.restore();
+}
+let tPrev = 0;
+function loop(t) {
+  requestAnimationFrame(loop);
+  const dt = Math.min(0.03, (t - tPrev) / 1000 || 0.016);
+  tPrev = t;
+  step(dt);
+  draw();
+}
+/* 触控 */
+const padRow = C.h('div', { id: 'padRow' });
+const mkKey = (txt, key) => {
+  const b = C.h('div', { class: 'pk' }, txt);
+  const on = e => { e.preventDefault(); keys[key] = true; };
+  const off = e => { e.preventDefault(); keys[key] = false; };
+  b.addEventListener('pointerdown', on);
+  b.addEventListener('pointerup', off);
+  b.addEventListener('pointerleave', off);
+  b.addEventListener('pointercancel', off);
+  return b;
+};
+padRow.append(mkKey('◀', 'left'), mkKey('▶', 'right'), mkKey('⤒ 跳', 'jump'));
+shell.main.appendChild(padRow);
+function refreshActions() {
+  shell.actions.textContent = '';
+  shell.actions.appendChild(C.h('button', { class: 'btn primary', text: `第${lvIndex + 1}关重开`, onclick: () => loadLevel(lvIndex) }));
+  shell.actions.appendChild(C.h('button', { class: 'btn ghost', text: '回到第1关', onclick: () => { lives = 3; coinsGot = 0; loadLevel(0); } }));
+}
+layout();
+loadLevel(lvIndex);
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

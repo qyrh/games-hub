@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#0a2a25">
+<title>合成星球 · 宇宙进化</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230f4038'/%3E%3Ccircle cx='32' cy='32' r='16' fill='%23e8a33d'/%3E%3Ccircle cx='26' cy='26' r='5' fill='%23ffcf7d'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="assets/style.css">
+<style>
+#stageWrap { position: relative; }
+#evoBar { display: flex; gap: 4px; align-items: center; justify-content: center; flex-wrap: wrap; margin: 4px 0; }
+.evo { border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 13px; box-shadow: inset -3px -4px 6px rgba(0,0,0,.35); position: relative; }
+.evo small { position: absolute; bottom: -13px; font-size: 9px; color: var(--ink-3); white-space: nowrap; }
+.evo.peak { outline: 2px solid var(--gold); }
+</style>
+</head>
+<body>
+<script src="assets/common.js"></script>
+<script>
+'use strict';
+/* ================= 合成星球：物理核心（全局可测） =================
+   圆形刚体近似：重力 + 位置修正碰撞 + 同级合并 */
+const TIERS = [
+  { n: '陨石', r: 14, c: '#8a8f98' },
+  { n: '月球', r: 20, c: '#cfd4dc' },
+  { n: '水星', r: 27, c: '#b8a58c' },
+  { n: '火星', r: 35, c: '#d96f4a' },
+  { n: '金星', r: 44, c: '#e8c96a' },
+  { n: '地球', r: 54, c: '#4d9be6' },
+  { n: '海王', r: 65, c: '#4a6de0' },
+  { n: '土星', r: 78, c: '#e3c07f' },
+  { n: '木星', r: 93, c: '#d89a5e' },
+  { n: '恒星', r: 110, c: '#f2d774' },
+  { n: '黑洞', r: 130, c: '#2b2340' }
+];
+const SCORES = [0, 2, 6, 14, 28, 56, 108, 210, 420, 840, 1680];
+function makeBody(tier, x, y, vx, vy) {
+  return { tier, x, y, vx: vx || 0, vy: vy || 0, r: TIERS[tier].r, dead: false, merged: false };
+}
+/* 一步物理：重力 + 墙壁 + 两两分离 + 摩擦（无旋转近似） */
+function physicsStep(bodies, W, H, dt) {
+  const g = 1500;
+  for (const b of bodies) {
+    b.vy += g * dt;
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
+  }
+  /* 墙与地 */
+  for (const b of bodies) {
+    if (b.x - b.r < 0) { b.x = b.r; b.vx = Math.abs(b.vx) * 0.3; }
+    if (b.x + b.r > W) { b.x = W - b.r; b.vx = -Math.abs(b.vx) * 0.3; }
+    if (b.y + b.r > H) { b.y = H - b.r; b.vy = 0; b.vx *= 0.85; }
+  }
+  /* 两两碰撞：位置分离 + 速度衰减 */
+  for (let iter = 0; iter < 2; iter++) {
+    for (let i = 0; i < bodies.length; i++) {
+      for (let j = i + 1; j < bodies.length; j++) {
+        const a = bodies[i], b = bodies[j];
+        const dx = b.x - a.x, dy = b.y - a.y;
+        const d2 = dx * dx + dy * dy;
+        const rr = a.r + b.r;
+        if (d2 >= rr * rr || d2 === 0) continue;
+        const d = Math.sqrt(d2);
+        const overlap = rr - d;
+        const nx = dx / d, ny = dy / d;
+        const push = overlap / 2 * 0.9;
+        a.x -= nx * push; a.y -= ny * push;
+        b.x += nx * push; b.y += ny * push;
+        /* 简单非弹性碰撞 */
+        const va = a.vx * nx + a.vy * ny, vb = b.vx * nx + b.vy * ny;
+        const avg = (va + vb) / 2;
+        a.vx += (avg - va) * nx * 0.9; a.vy += (avg - va) * ny * 0.9;
+        b.vx += (avg - vb) * nx * 0.9; b.vy += (avg - vb) * ny * 0.9;
+      }
+    }
+  }
+}
+/* 合并：同级相触 → 下一级；返回得分 */
+function mergeAll(bodies) {
+  let score = 0;
+  const out = [];
+  for (let i = 0; i < bodies.length; i++) {
+    const a = bodies[i];
+    if (a.dead) continue;
+    for (let j = i + 1; j < bodies.length; j++) {
+      const b = bodies[j];
+      if (b.dead || a.dead) continue;
+      if (a.tier !== b.tier || a.tier >= TIERS.length - 1) continue;
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const rr = (a.r + b.r) * 0.92;
+      if (dx * dx + dy * dy < rr * rr) {
+        a.dead = 1; b.dead = 1;
+        const nt = a.tier + 1;
+        const nx = (a.x + b.x) / 2, ny = (a.y + b.y) / 2;
+        out.push(makeBody(nt, nx, ny, (a.vx + b.vx) / 4, Math.min(a.vy, b.vy) * 0.3));
+        score += SCORES[nt];
+      }
+    }
+  }
+  if (out.length) {
+    for (const b of bodies) if (!b.dead) out.push(b);
+    return { bodies: out, score };
+  }
+  return { bodies, score: 0 };
+}
+/* 溢出判定：最高点持续低于警戒线之上 → 结束 */
+function isOverflow(bodies, lineY, calmOnly) {
+  for (const b of bodies) {
+    if (b.y - b.r < lineY && (!calmOnly || Math.abs(b.vy) < 60)) return b;
+  }
+  return null;
+}
+
+/* ================= UI ================= */
+const shell = C.shell({ title: '合成星球', barActions: [
+  { label: '🔊', onClick: e => { const m = C.sfx.toggle(); e.target.textContent = m ? '🔇' : '🔊'; } },
+  { label: '玩法', onClick: () => C.modal({ title: '合成星球 · 玩法', html: '<p>点击顶部位置投放星球，<b>两个同级星球相碰合成下一级</b>：陨石→月球→水星→火星→金星→地球→海王→土星→木星→恒星→<b>黑洞</b>！</p><p>星球堆过<b>警戒线</b>即结束。合成黑洞后继续冲分。投放有 0.6 秒冷却。</p>' }) }
+]});
+const STAGE_W = 360, STAGE_H = 460, LINE_Y = 92;
+let bodies = [], score = 0, best = C.store.get('suika.best', 0), over = false;
+let nextTier = 0, dropCd = 0, overflowT = 0, shakeT = 0;
+const evoBar = C.h('div', { id: 'evoBar' });
+const stageWrap = C.h('div', { id: 'stageWrap' });
+const canvas = C.h('canvas', { class: 'board' });
+stageWrap.appendChild(canvas);
+shell.main.append(evoBar, stageWrap);
+let CW = STAGE_W, CH = STAGE_H, SCALE = 1;
+
+function layout() {
+  CW = Math.min(window.innerWidth - 26, 380);
+  SCALE = CW / STAGE_W;
+  CH = STAGE_H * SCALE;
+  const dpr = Math.min(devicePixelRatio || 1, 2.5);
+  canvas.width = CW * dpr; canvas.height = CH * dpr;
+  canvas.style.width = CW + 'px'; canvas.style.height = CH + 'px';
+  canvas.getContext('2d').setTransform(dpr * SCALE, 0, 0, dpr * SCALE, 0, 0);
+  renderEvo();
+}
+window.addEventListener('resize', () => { const vw = innerWidth, vh = innerHeight; if (vw === (window.__lvw||0) && Math.abs(vh-(window.__lvh||0))<140) return; window.__lvw=vw; window.__lvh=vh; layout(); });
+
+function renderEvo() {
+  evoBar.textContent = '';
+  const peak = bodies.length ? Math.max(...bodies.map(b => b.tier)) : -1;
+  TIERS.forEach((t, i) => {
+    if (i === TIERS.length - 1) return;
+    const d = C.h('div', { class: 'evo' + (i === peak ? ' peak' : '') });
+    const px = 12 + i * 2.4;
+    d.style.width = d.style.height = px + 'px';
+    d.style.background = t.c;
+    d.title = t.n;
+    evoBar.appendChild(d);
+  });
+}
+let hoverX = STAGE_W / 2;
+canvas.addEventListener('pointermove', e => { hoverX = C.evPos(e, canvas).x / SCALE; });
+canvas.addEventListener('pointerdown', e => {
+  if (over) return;
+  drop(C.evPos(e, canvas).x / SCALE);
+});
+function drop(x) {
+  if (dropCd > 0 || over) return;
+  const t = nextTier;
+  const clampedX = Math.max(TIERS[t].r, Math.min(STAGE_W - TIERS[t].r, x));
+  bodies.push(makeBody(t, clampedX, 46, 0, 60));
+  nextTier = Math.floor(C.rand() * 4);
+  dropCd = 0.6;
+  C.sfx.place();
+  renderEvo();
+}
+function setStatus(html) { shell.status.innerHTML = html; }
+let lastT = 0;
+function loop(t) {
+  requestAnimationFrame(loop);
+  const dt = Math.min(0.033, (t - lastT) / 1000 || 0.016);
+  lastT = t;
+  if (over) return;
+  dropCd = Math.max(0, dropCd - dt);
+  physicsStep(bodies, STAGE_W, STAGE_H, dt);
+  const mr = mergeAll(bodies);
+  if (mr.score) {
+    bodies = mr.bodies;
+    score += mr.score;
+    C.sfx.good();
+    shakeT = 0.12;
+    if (score > best) { best = score; C.store.set('suika.best', best); }
+    renderEvo();
+  }
+  /* 溢出计时 */
+  const ov = isOverflow(bodies, LINE_Y, true);
+  if (ov) {
+    overflowT += dt;
+    if (overflowT > 1.6) {
+      over = true;
+      C.sfx.lose();
+      C.result({ win: false, title: '☄️ 星球溢出', detail: `<p style="text-align:center">得分 ${score} · 最佳 ${best}<br>最高级：${TIERS[Math.max(...bodies.map(b => b.tier))].n}</p>`, again: newGame });
+    }
+  } else overflowT = Math.max(0, overflowT - dt);
+  draw();
+  setStatus(`分数 <b>${score}</b> · 最佳 ${best}${dropCd > 0 ? ` · 冷却 ${dropCd.toFixed(1)}s` : ' · 点击投放'}`);
+}
+function draw() {
+  const ctx = canvas.getContext('2d');
+  ctx.save();
+  if (shakeT > 0) { shakeT -= 0.016; ctx.translate((C.rand() - .5) * 6, (C.rand() - .5) * 6); }
+  /* 深空背景 */
+  const g = ctx.createLinearGradient(0, 0, 0, STAGE_H);
+  g.addColorStop(0, '#0b1026'); g.addColorStop(1, '#050817');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, STAGE_W, STAGE_H);
+  /* 星野 */
+  ctx.fillStyle = 'rgba(255,255,255,.5)';
+  for (let i = 0; i < 26; i++) {
+    const sx = (i * 97) % STAGE_W, sy = (i * 53) % STAGE_H;
+    ctx.globalAlpha = 0.2 + 0.5 * Math.abs(Math.sin(i + performance.now() / 900));
+    ctx.fillRect(sx, sy, 2, 2);
+  }
+  ctx.globalAlpha = 1;
+  /* 警戒线 */
+  ctx.strokeStyle = overflowT > 0 ? '#e5484d' : 'rgba(240,198,116,.5)';
+  ctx.setLineDash([8, 6]);
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(0, LINE_Y); ctx.lineTo(STAGE_W, LINE_Y); ctx.stroke();
+  ctx.setLineDash([]);
+  /* 预览投放 */
+  if (!over && dropCd <= 0) {
+    ctx.globalAlpha = 0.5;
+    const t = TIERS[nextTier];
+    ctx.beginPath(); ctx.arc(hoverX, 46, t.r, 0, 7);
+    ctx.fillStyle = t.c; ctx.fill();
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = 'rgba(255,255,255,.3)';
+    ctx.setLineDash([4, 6]);
+    ctx.beginPath(); ctx.moveTo(hoverX, 46 + t.r); ctx.lineTo(hoverX, STAGE_H); ctx.stroke();
+    ctx.setLineDash([]);
+  }
+  /* 星球 */
+  for (const b of bodies) {
+    const t = TIERS[b.tier];
+    ctx.save();
+    ctx.shadowColor = b.tier >= 9 ? t.c : 'rgba(0,0,0,.5)';
+    ctx.shadowBlur = b.tier >= 9 ? 30 : 8;
+    const gg = ctx.createRadialGradient(b.x - b.r * .3, b.y - b.r * .35, b.r * .1, b.x, b.y, b.r);
+    gg.addColorStop(0, lighten(t.c, 30));
+    gg.addColorStop(1, t.c);
+    ctx.fillStyle = gg;
+    ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, 7); ctx.fill();
+    ctx.restore();
+    /* 土星环 */
+    if (b.tier === 7) {
+      ctx.strokeStyle = 'rgba(227,192,127,.8)';
+      ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.ellipse(b.x, b.y, b.r * 1.5, b.r * .45, -.4, 0, 7); ctx.stroke();
+    }
+    if (b.tier === 10) {  /* 黑洞吸积盘 */
+      ctx.strokeStyle = 'rgba(200,140,255,.7)';
+      ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.ellipse(b.x, b.y, b.r * 1.4, b.r * .4, .3, 0, 7); ctx.stroke();
+    }
+    /* 名字 */
+    ctx.fillStyle = 'rgba(0,0,0,.55)';
+    ctx.font = 'bold 11px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(t.n, b.x, b.y + 3);
+  }
+  ctx.restore();
+}
+function lighten(hex, amt) {
+  const n = parseInt(hex.slice(1), 16);
+  const r = Math.min(255, (n >> 16) + amt), g2 = Math.min(255, ((n >> 8) & 255) + amt), b = Math.min(255, (n & 255) + amt);
+  return `rgb(${r},${g2},${b})`;
+}
+function refreshActions() {
+  shell.actions.textContent = '';
+  shell.actions.appendChild(C.h('button', { class: 'btn primary', text: '新开局', onclick: newGame }));
+}
+function newGame() {
+  bodies = []; score = 0; over = false; dropCd = 0; overflowT = 0;
+  nextTier = Math.floor(C.rand() * 4);
+  refreshActions(); renderEvo();
+}
+layout();
+newGame();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

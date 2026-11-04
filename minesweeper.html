@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#0a2a25">
+<title>扫雷对战 · 逻辑博弈</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230f4038'/%3E%3Ctext x='32' y='45' font-size='36' text-anchor='middle'%3E💣%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="assets/style.css">
+<style>
+#grid { display: grid; gap: 3px; touch-action: manipulation; }
+.g { width: var(--cs); height: var(--cs); border-radius: 4px; display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: calc(var(--cs) * .5); background: linear-gradient(160deg, #2b5e57, #1d4a44); box-shadow: inset 0 -2px 0 rgba(0,0,0,.2); cursor: pointer; user-select: none; }
+.g.open { background: rgba(255,255,255,.07); box-shadow: none; cursor: default; }
+.g.mine { background: #7a2428; }
+.g.p1 { outline: 2px solid #f0c674; outline-offset: -2px; }
+.g.a { outline: 2px solid #57b0ff; outline-offset: -2px; }
+.n1 { color: #57b0ff; } .n2 { color: #43d99b; } .n3 { color: #f0c674; } .n4 { color: #ff8b8f; } .n5 { color: #e5484d; } .n6 { color: #c678dd; } .n7 { color: #fff; } .n8 { color: #999; }
+.vsRow { display: flex; gap: 14px; align-items: center; justify-content: center; font-size: 14px; margin-bottom: 6px; }
+.vs { padding: 3px 12px; border-radius: 9px; border: 1px solid var(--line); }
+.vs.on { border-color: var(--gold); background: rgba(240,198,116,.12); color: var(--gold); font-weight: 700; }
+.vs .heart { color: #e5484d; }
+</style>
+</head>
+<body>
+<script src="assets/common.js"></script>
+<script>
+'use strict';
+/* ================= 扫雷对战核心（全局可测） =================
+   12×12，26 雷。轮流翻格：数字=得分（1-8分），雷=-1命并轮空；
+   三命先耗尽者负；若雷全揭或无可翻格 → 分高者胜 */
+const GW = 12, GH = 12, MINES = 26;
+function buildBoard(seed) {
+  const rnd = C.rng(seed);
+  const mines = new Uint8Array(GW * GH);
+  let placed = 0;
+  while (placed < MINES) {
+    const p = Math.floor(rnd() * GW * GH);
+    if (!mines[p]) { mines[p] = 1; placed++; }
+  }
+  const nums = new Uint8Array(GW * GH);
+  for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) {
+    if (mines[y * GW + x]) continue;
+    let n = 0;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const nx = x + dx, ny = y + dy;
+      if (nx >= 0 && nx < GW && ny >= 0 && ny < GH && mines[ny * GW + nx]) n++;
+    }
+    nums[y * GW + x] = n;
+  }
+  return { mines, nums, open: new Uint8Array(GW * GH) };
+}
+function neighborsP(p) {
+  const x = p % GW, y = (p / GW) | 0, out = [];
+  for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+    if (!dx && !dy) continue;
+    const nx = x + dx, ny = y + dy;
+    if (nx >= 0 && nx < GW && ny >= 0 && ny < GH) out.push(ny * GW + nx);
+  }
+  return out;
+}
+/* 约束求解：基本规则 + 子集规则，返回 { safe:Set, known:Set }（轮次上限防震荡） */
+function solveConstraints(bd) {
+  const safe = new Set(), known = new Set();
+  for (let round = 0; round < 24; round++) {
+    let changed = false;
+    const cons = [];
+    for (let p = 0; p < GW * GH; p++) {
+      if (!bd.open[p] || bd.mines[p]) continue;
+      const nbrs = neighborsP(p);
+      const unknown = nbrs.filter(q => !bd.open[q] && !known.has(q) && !safe.has(q));
+      const flagged = nbrs.filter(q => known.has(q));
+      if (!unknown.length) continue;
+      const rest = bd.nums[p] - flagged.length;
+      cons.push({ n: rest, cells: unknown });
+      if (rest === unknown.length) {                    // 剩余全是雷
+        for (const q of unknown) if (!known.has(q)) { known.add(q); changed = true; }
+      } else if (rest === 0) {                          // 剩余全安全
+        for (const q of unknown) if (!safe.has(q)) { safe.add(q); changed = true; }
+      }
+    }
+    /* 子集规则：A ⊂ B → B\A 可判 */
+    for (const A of cons) {
+      for (const B of cons) {
+        if (A === B || A.cells.length >= B.cells.length) continue;
+        if (!A.cells.every(c => B.cells.includes(c))) continue;
+        const diff = B.cells.filter(c => !A.cells.includes(c));
+        if (!diff.length) continue;
+        if (A.n === A.cells.length || B.n - A.n === diff.length) {
+          for (const q of diff) if (!known.has(q) && !safe.has(q)) { known.add(q); changed = true; }
+        } else if (B.n - A.n === 0) {
+          for (const q of diff) if (!safe.has(q) && !known.has(q)) { safe.add(q); changed = true; }
+        }
+      }
+    }
+    if (!changed) break;
+  }
+  return { safe, known };
+}
+/* AI 决策：确定安全且分高 → 已知雷避开 → 未知格最低风险 */
+function aiPick(bd, openedByAI) {
+  const { safe, known } = solveConstraints(bd);
+  let best = -1, bv = -1;
+  for (const q of safe) {
+    if (bd.open[q]) continue;
+    const v = bd.nums[q];
+    if (v > bv) { bv = v; best = q; }
+  }
+  if (best >= 0) return { p: best, why: '推理安全' };
+  /* 风险估计：邻接数字格的 (雷数-已知雷)/未知数 最小 */
+  let minRisk = 2, cand = -1;
+  const frontier = [];
+  for (let p = 0; p < GW * GH; p++) if (!bd.open[p] && !known.has(p) && neighborsP(p).some(q => bd.open[q] && !bd.mines[q])) frontier.push(p);
+  let unknownTotal = 0, minesLeft = 0;
+  for (let p = 0; p < GW * GH; p++) if (!bd.open[p] && !known.has(p)) unknownTotal++;
+  for (const k of known) if (!bd.open[k]) minesLeft++;
+  const globalRisk = unknownTotal ? (MINES - countOpened(bd) - minesLeft - 0) / unknownTotal : 1;
+  for (const p of frontier) {
+    /* 局部约束风险 */
+    let worst = 0;
+    for (const q of neighborsP(p)) {
+      if (!bd.open[q] || bd.mines[q]) continue;
+      const n = bd.nums[q];
+      const nbrs = neighborsP(q);
+      const unk = nbrs.filter(x => !bd.open[x] && !known.has(x)).length;
+      const flg = nbrs.filter(x => known.has(x)).length;
+      if (unk > 0) worst = Math.max(worst, (n - flg) / unk);
+    }
+    const risk = Math.max(worst, 0);
+    if (risk < minRisk) { minRisk = risk; cand = p; }
+  }
+  if (cand >= 0) return { p: cand, why: `风险 ${(minRisk * 100).toFixed(0)}%` };
+  /* 无 frontier → 任意未开 */
+  for (let p = 0; p < GW * GH; p++) if (!bd.open[p] && !known.has(p)) return { p, why: '盲开' };
+  for (let p = 0; p < GW * GH; p++) if (!bd.open[p]) return { p, why: '盲开' };
+  return null;
+}
+function countOpened(bd) { let n = 0; for (let i = 0; i < GW * GH; i++) if (bd.open[i]) n++; return n; }
+
+/* ================= UI ================= */
+const shell = C.shell({ title: '扫雷对战', barActions: [
+  { label: '🔊', onClick: e => { const m = C.sfx.toggle(); e.target.textContent = m ? '🔇' : '🔊'; } },
+  { label: '玩法', onClick: () => C.modal({ title: '扫雷对战 · 玩法', html: '<p>与 AI 轮流翻格。<b>数字格 = 得分</b>（数字几得几分），翻到<b>雷扣 1 命</b>并轮空。三命先耗尽者负；格尽或雷尽则<b>分高者胜</b>。</p><p>AI 使用<b>完整约束推理</b>（单格 + 子集规则）确定安全格与雷格，只在无确定解时按风险概率出手。</p>' }) }
+]});
+let bd = buildBoard((C.rand() * 1e9) >>> 0);
+let scores = [0, 0], lives = [3, 3], turn = 0, over = false, busy = false;
+let lastP = [-1, -1];
+const vsRow = C.h('div', { class: 'vsRow' });
+const vsMe = C.h('div', { class: 'vs', html: '你 <b id="s1">0</b> · <span class="heart" id="l1">❤❤❤</span>' });
+const vsAI = C.h('div', { class: 'vs', html: 'AI <b id="s2">0</b> · <span class="heart" id="l2">❤❤❤</span>' });
+vsRow.append(vsMe, vsAI);
+const gridEl = C.h('div', { id: 'grid' });
+gridEl.style.setProperty('--cs', 'min(7.4vw, 34px)');
+gridEl.style.gridTemplateColumns = `repeat(${GW}, var(--cs))`;
+shell.main.append(vsRow, gridEl);
+const cells = [];
+for (let i = 0; i < GW * GH; i++) {
+  const c = C.h('div', { class: 'g' });
+  c.addEventListener('pointerdown', () => tap(i));
+  cells.push(c);
+  gridEl.appendChild(c);
+}
+function render() {
+  for (let p = 0; p < GW * GH; p++) {
+    const c = cells[p];
+    if (bd.open[p]) {
+      c.className = 'g open' + (bd.mines[p] ? ' mine' : '') + (lastP[0] === p ? ' p1' : '') + (lastP[1] === p ? ' a' : '');
+      c.textContent = bd.mines[p] ? '💥' : bd.nums[p] ? bd.nums[p] : '';
+      if (!bd.mines[p] && bd.nums[p]) c.classList.add('n' + bd.nums[p]);
+    } else {
+      c.className = 'g';
+      c.textContent = '';
+    }
+  }
+  document.getElementById('s1').textContent = scores[0];
+  document.getElementById('s2').textContent = scores[1];
+  document.getElementById('l1').textContent = '❤'.repeat(lives[0]) || '—';
+  document.getElementById('l2').textContent = '❤'.repeat(lives[1]) || '—';
+  vsMe.classList.toggle('on', turn === 0 && !over);
+  vsAI.classList.toggle('on', turn === 1 && !over);
+}
+function setStatus(html) { shell.status.innerHTML = html; }
+function tap(p) {
+  if (over || busy || turn !== 0 || bd.open[p]) return;
+  reveal(0, p);
+  if (!over) setTimeout(aiTurn, 500);
+}
+function reveal(who, p) {
+  bd.open[p] = 1;
+  lastP[who] = p;
+  if (bd.mines[p]) {
+    lives[who]--;
+    C.sfx.bad();
+    setStatus(who === 0 ? '<span class="lose">💥 踩雷！扣一命并轮空</span>' : '💥 AI 踩雷！轮到你');
+  } else {
+    scores[who] += bd.nums[p];
+    C.sfx.click();
+    setStatus(who === 0 ? `+${bd.nums[p]} 分` : `AI +${bd.nums[p]} 分`);
+  }
+  render();
+  checkEnd();
+  if (!over) turn = 1 - turn;
+}
+function checkEnd() {
+  if (lives[0] <= 0 || lives[1] <= 0) {
+    over = true;
+    const win = lives[1] <= 0 && lives[0] > 0 ? true : lives[0] <= 0 && lives[1] > 0 ? false : scores[0] >= scores[1];
+    return finish(win, '命尽');
+  }
+  let any = 0;
+  for (let i = 0; i < GW * GH; i++) if (!bd.open[i]) any++;
+  if (!any) {
+    over = true;
+    return finish(scores[0] >= scores[1], '棋盘揭尽');
+  }
+}
+function finish(win, why) {
+  setStatus(win ? `<span class="win">${why} · 你赢了 ${scores[0]}:${scores[1]}</span>` : `${why} · AI 胜 ${scores[1]}:${scores[0]}`);
+  C.result({ win, title: win ? '🎉 排雷大师' : '💀 惜败', detail: `<p style="text-align:center">你 ${scores[0]} 分 ❤${'❤'.repeat(Math.max(0, lives[0]))} · AI ${scores[1]} 分 ❤${'❤'.repeat(Math.max(0, lives[1]))}</p>`, again: newGame });
+}
+function aiTurn() {
+  if (over) return;
+  busy = true;
+  setTimeout(() => {
+    const pick = aiPick(bd);
+    busy = false;
+    if (!pick) { over = true; checkEnd(); return; }
+    setStatus(`AI ${pick.why} · 翻开 ${String.fromCharCode(65 + pick.p % GW)}${(pick.p / GW | 0) + 1}…`);
+    setTimeout(() => reveal(1, pick.p), 350);
+  }, 260);
+}
+function refreshActions() {
+  shell.actions.textContent = '';
+  shell.actions.appendChild(C.h('button', { class: 'btn primary', text: '新对局', onclick: newGame }));
+}
+function newGame() {
+  bd = buildBoard((C.rand() * 1e9) >>> 0);
+  scores = [0, 0]; lives = [3, 3]; turn = 0; over = false; busy = false;
+  lastP = [-1, -1];
+  refreshActions(); render();
+  setStatus('你先翻 · 数字=得分，雷=扣命');
+}
+newGame();
+</script>
+</body>
+</html>

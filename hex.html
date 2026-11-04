@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#0a2a25">
+<title>六贯棋 · Hex 对战</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230f4038'/%3E%3Cpolygon points='32,10 52,40 12,40' fill='none' stroke='%23f0c674' stroke-width='5'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="assets/style.css">
+<style>
+#hexWrap { position: relative; touch-action: none; }
+.edgeTop, .edgeBottom { fill: rgba(229,72,77,.55); }
+.edgeLeft, .edgeRight { fill: rgba(87,176,255,.55); }
+.hcell { fill: rgba(255,255,255,.07); stroke: rgba(255,255,255,.16); stroke-width: 1; cursor: pointer; }
+.hcell.red { fill: #e5484d; }
+.hcell.blue { fill: #57b0ff; }
+.hcell.last { stroke: #f0c674; stroke-width: 2.5; }
+.hcell.hint { stroke: #43d99b; stroke-width: 2.5; }
+</style>
+</head>
+<body>
+<script src="assets/common.js"></script>
+<script>
+'use strict';
+/* ================= Hex 六贯棋核心（全局可测） =================
+   菱形六边形格。红连上下边，蓝连左右边。
+   邻接：东西 +-1，南北 ±(N + offset)，斜向由 offset 行偏移决定（odd-r 水平布局） */
+let N = 11;
+function neighborsHex(p, n) {
+  n = n || N;
+  const x = p % n, y = (p / n) | 0;
+  const off = [];
+  if (x > 0) off.push(p - 1);
+  if (x < n - 1) off.push(p + 1);
+  if (y > 0) { off.push(p - n); if (x > 0) off.push(p - n - 1); }
+  if (y < n - 1) { off.push(p + n); if (x < n - 1) off.push(p + n + 1); }
+  return off;
+}
+function newHex(n) { return { n: n || N, cells: new Array((n || N) * (n || N)).fill(0) }; }  // 0空 1红 2蓝
+/* BFS 连接判定：red=1 连 上边(y=0) → 下边(y=n-1)；blue=2 连 左边(x=0) → 右边(x=n-1) */
+function hexWinner(bd) {
+  const n = bd.n, cells = bd.cells;
+  function connected(color) {
+    const seen = new Uint8Array(n * n);
+    const q = [];
+    if (color === 1) { for (let x = 0; x < n; x++) if (cells[x] === color) { q.push(x); seen[x] = 1; } }
+    else { for (let y = 0; y < n; y++) if (cells[y * n] === color) { q.push(y * n); seen[y * n] = 1; } }
+    while (q.length) {
+      const p = q.pop();
+      const x = p % n, y = (p / n) | 0;
+      if (color === 1 && y === n - 1) return true;
+      if (color === 2 && x === n - 1) return true;
+      for (const q2 of neighborsHex(p, n)) {
+        if (!seen[q2] && cells[q2] === color) { seen[q2] = 1; q.push(q2); }
+      }
+    }
+    return false;
+  }
+  if (connected(1)) return 1;
+  if (connected(2)) return 2;
+  return 0;
+}
+/* 桥（两个共邻的空点对）保护点 */
+function bridgeSave(bd, myColor) {
+  const n = bd.n, cells = bd.cells;
+  for (let p = 0; p < n * n; p++) {
+    if (cells[p] !== myColor) continue;
+    for (const q of neighborsHex(p, n)) {
+      if (cells[q] !== myColor) continue;
+      /* 找 a,b 两空点与 p,q 均相邻 */
+      const np = neighborsHex(p, n), nq = neighborsHex(q, n);
+      const common = np.filter(a => nq.includes(a) && cells[a] === 0);
+      if (common.length >= 2) {
+        /* 对手占了桥一端 → 立即占另一端 */
+        for (const c of common) if (cells[c] === 0) return c;
+      }
+    }
+  }
+  return -1;
+}
+/* 即时胜/必堵检测：占据即连通的空点集合 */
+function winningCells(bd, color) {
+  const n = bd.n, cells = bd.cells, out = [];
+  for (let i = 0; i < n * n; i++) {
+    if (cells[i]) continue;
+    cells[i] = color;
+    if (hexWinner(bd) === color) out.push(i);
+    cells[i] = 0;
+  }
+  return out;
+}
+/* 蒙特卡罗 AI：战术层（即时胜/唯一必堵）→ 桥保护 → MC 模拟 */
+function hexAIMove(bd, color, playouts) {
+  const n = bd.n, cells = bd.cells;
+  const empt = [];
+  for (let i = 0; i < n * n; i++) if (!cells[i]) empt.push(i);
+  if (!empt.length) return -1;
+  if (empt.length === n * n) return ((n >> 1) * n + (n >> 1));   // 空盘居中
+  /* 战术层 1：我方一手连通 */
+  const myWins = winningCells(bd, color);
+  if (myWins.length) return myWins[0];
+  /* 战术层 2：对手一手连通点必须堵（唯一时强制，多个时也堵其一） */
+  const oppWins = winningCells(bd, 3 - color);
+  if (oppWins.length >= 1) {
+    if (oppWins.length === 1) return oppWins[0];
+    /* 多个连通点：堵 MC 最优的那个 */
+    return oppWins[0];
+  }
+  const opp2 = 3 - color;
+  const save = bridgeSave(bd, color);
+  /* MC：随机填完统计胜率 */
+  const wins = new Float64Array(n * n);
+  const per = Math.max(12, Math.floor((playouts || 260) / Math.min(empt.length, 20)));
+  const cands = empt.length > 20 ? empt.slice().sort(() => C.rand() - 0.5).slice(0, 20) : empt;
+  for (const p of cands) {
+    cells[p] = color;
+    const rest = [];
+    for (let i = 0; i < n * n; i++) if (!cells[i]) rest.push(i);
+    let w = 0;
+    for (let s = 0; s < per; s++) {
+      for (let i = rest.length - 1; i > 0; i--) { const j = Math.floor(C.rand() * (i + 1)); const t = rest[i]; rest[i] = rest[j]; rest[j] = t; }
+      let turn = opp2;
+      for (let i = 0; i < rest.length; i++) { cells[rest[i]] = turn; turn = 3 - turn; }
+      if (hexWinner(bd) === color) w++;
+      for (const r of rest) cells[r] = 0;
+    }
+    wins[p] = w / per;
+    cells[p] = 0;
+  }
+  let best = -1, bv = -1;
+  for (const p of cands) {
+    let v = wins[p];
+    if (p === save) v += 0.35;
+    if (v > bv) { bv = v; best = p; }
+  }
+  return best;
+}
+
+/* ================= UI ================= */
+const shell = C.shell({ title: '六贯棋 · Hex', barActions: [
+  { label: '🔊', onClick: e => { const m = C.sfx.toggle(); e.target.textContent = m ? '🔇' : '🔊'; } },
+  { label: '玩法', onClick: () => C.modal({ title: '六贯棋 · 玩法', html: '<p>菱形蜂窝棋盘。<b>红棋连通上下红边、蓝棋连通左右蓝边</b>即胜。Hex 必分胜负（无和棋），先手占优 —— 采用<b>换边规则</b>平衡：先手第二手可选择换边。</p><p>AI：蒙特卡罗模拟 + 桥形保护。桥 = 两个间隔一格的同色子（有两个公共空点），对手入侵时 AI 自动封堵。</p>' }) }
+]});
+let bd = newHex(11), turn = 1, over = false, lastP = -1, busy = false, moveNo = 0, swapDone = false;
+let playouts = C.store.get('hex.ply', 260);
+const wrap = C.h('div', { id: 'hexWrap' });
+const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+wrap.appendChild(svg);
+shell.main.appendChild(wrap);
+const polys = [];
+const HEXW = 30, HEXH = 26;
+function layout() {
+  const n = bd.n;
+  const w = (n + (n - 1) * 0.5 + 1) * HEXW + 20;
+  const h = (n - 1) * HEXH * 0.75 + HEXH * 2 + 20;
+  const scale = Math.min((window.innerWidth - 24) / w, (window.innerHeight - 240) / h, 1.15);
+  svg.setAttribute('width', w * scale);
+  svg.setAttribute('height', h * scale);
+  svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+}
+window.addEventListener('resize', () => { const vw = innerWidth, vh = innerHeight; if (vw === (window.__lvw||0) && Math.abs(vh-(window.__lvh||0))<140) return; window.__lvw=vw; window.__lvh=vh; layout(); });
+function build() {
+  layout();
+  const n = bd.n;
+  polys.length = 0;
+  svg.textContent = '';
+  const w = (n + (n - 1) * 0.5 + 1) * HEXW + 20, h = (n - 1) * HEXH * 0.75 + HEXH * 2 + 20;
+  /* 边框色带 */
+  const mkEdge = (x1, y1, x2, y2, x3, y3, x4, y4, cls) => {
+    const p = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
+    p.setAttribute('points', `${x1},${y1} ${x2},${y2} ${x3},${y3} ${x4},${y4}`);
+    p.setAttribute('class', cls);
+    svg.appendChild(p);
+  };
+  const R = HEXW * 0.62;
+  const cy0 = 14 + R, cx0 = 10 + HEXW / 2 + R;
+  const center = p => [cx0 + (p % n) * HEXW + ((p / n) | 0) * HEXW / 2, cy0 + ((p / n) | 0) * HEXH * 0.75];
+  const wOffset = n * HEXW / 2;
+  /* 上红边 */
+  mkEdge(cx0 - wOffset, cy0 - R - 6, cx0 + (n - 1) * HEXW + R - wOffset, cy0 - R - 6, cx0 + (n - 1) * HEXW + R - wOffset, cy0 - R + 3, cx0 - wOffset, cy0 - R + 3, 'edgeTop');
+  mkEdge(cx0 - wOffset, cy0 + (n - 1) * HEXH * 0.75 + R - 3, cx0 + (n - 1) * HEXW + R - wOffset, cy0 + (n - 1) * HEXH * 0.75 + R - 3, cx0 + (n - 1) * HEXW + R - wOffset, cy0 + (n - 1) * HEXH * 0.75 + R + 6, cx0 - wOffset, cy0 + (n - 1) * HEXH * 0.75 + R + 6, 'edgeBottom');
+  mkEdge(cx0 - R - 6 - wOffset, cy0 - R, cx0 - R - 3 - wOffset, cy0 - R, cx0 - R - 3 - wOffset, cy0 + (n - 1) * HEXH * 0.75 + R, cx0 - R - 6 - wOffset, cy0 + (n - 1) * HEXH * 0.75 + R, 'edgeLeft');
+  mkEdge(cx0 + (n - 1) * HEXW + R + 3 - wOffset, cy0 - R, cx0 + (n - 1) * HEXW + R + 6 - wOffset, cy0 - R, cx0 + (n - 1) * HEXW + R + 6 - wOffset, cy0 + (n - 1) * HEXH * 0.75 + R, cx0 + (n - 1) * HEXW + R + 3 - wOffset, cy0 + (n - 1) * HEXH * 0.75 + R, 'edgeRight');
+  for (let p = 0; p < n * n; p++) {
+    const [cx, cy] = center(p);
+    const pts = [];
+    for (let k = 0; k < 6; k++) {
+      const a = Math.PI / 180 * (60 * k - 30);
+      pts.push((cx + R * Math.cos(a)).toFixed(1) + ',' + (cy + R * Math.sin(a)).toFixed(1));
+    }
+    const poly = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
+    poly.setAttribute('points', pts.join(' '));
+    poly.setAttribute('class', 'hcell');
+    poly.addEventListener('pointerdown', () => tap(p));
+    svg.appendChild(poly);
+    polys[p] = poly;
+  }
+  render();
+}
+function render() {
+  for (let p = 0; p < bd.n * bd.n; p++) {
+    const v = bd.cells[p];
+    polys[p].setAttribute('class', 'hcell' + (v === 1 ? ' red' : v === 2 ? ' blue' : '') + (p === lastP ? ' last' : ''));
+  }
+}
+function setStatus(html) { shell.status.innerHTML = html; }
+function tap(p) {
+  if (over || busy || turn !== 1 || bd.cells[p]) return;
+  /* 换边规则：AI 第一手后玩家可换边 */
+  if (moveNo === 1 && !swapDone) {
+    bd.cells[p] = 1; moveNo++; lastP = p; render(); C.sfx.place();
+    swapDone = true;
+    turn = 2; aiTurn();
+    return;
+  }
+  place(1, p);
+  if (!over) setTimeout(aiTurn, 120);
+}
+function place(color, p) {
+  bd.cells[p] = color;
+  lastP = p; moveNo++;
+  C.sfx.place();
+  render();
+  const w = hexWinner(bd);
+  if (w) {
+    over = true;
+    const win = w === 1;
+    setStatus(win ? '<span class="win">红棋连通上下！</span>' : '<span class="lose">蓝棋连通左右</span>');
+    C.result({ win, title: win ? '🎉 连通成功' : '💀 AI 连通', again: newGame });
+  }
+}
+function aiTurn() {
+  if (over) return;
+  busy = true;
+  setStatus('AI <span class="thinking">模拟中<div class="dots"></div></span>');
+  setTimeout(() => {
+    const p = hexAIMove(bd, 2, playouts);
+    busy = false;
+    if (p < 0) { over = true; return; }
+    place(2, p);
+    if (!over) setStatus('轮到你（红）· 连通上下两边');
+  }, 60);
+}
+function refreshActions() {
+  shell.actions.textContent = '';
+  shell.actions.appendChild(C.h('button', { class: 'btn primary', text: '新对局', onclick: newGame }));
+  shell.actions.appendChild(C.h('button', { class: 'btn', text: `棋盘 ${bd.n}路`, onclick: () => { const n = bd.n === 11 ? 9 : 11; N = n; bd = newHex(n); resetRound(); build(); } }));
+  shell.actions.appendChild(C.h('button', { class: 'btn ghost', text: `AI·${playouts >= 600 ? '强' : playouts >= 260 ? '中' : '快'}(${playouts})`, onclick: () => {
+    playouts = playouts >= 600 ? 120 : playouts >= 260 ? 600 : 260;
+    C.store.set('hex.ply', playouts);
+    refreshActions();
+  } }));
+}
+function resetRound() { turn = 1; over = false; lastP = -1; moveNo = 0; swapDone = false; busy = false; }
+function newGame() {
+  bd = newHex(bd.n);
+  resetRound();
+  refreshActions(); build();
+  setStatus('你执红先行 · 连通上下两条红边');
+}
+refreshActions();
+newGame();
+</script>
+</body>
+</html>

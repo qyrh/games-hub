@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#0a2a25">
+<title>2048 · 合并数字</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230f4038'/%3E%3Ctext x='32' y='44' font-size='26' text-anchor='middle' fill='%23f0c674'%3E2048%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="assets/style.css">
+<style>
+#grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; width: min(88vw, 340px, 52vh); aspect-ratio: 1; background: rgba(255,255,255,.05); border-radius: 12px; padding: 8px; touch-action: none; }
+.cell { border-radius: 8px; display: flex; align-items: center; justify-content: center; font-weight: 800; background: rgba(255,255,255,.04); transition: transform .08s; user-select: none; }
+.cell.pop { animation: pop .14s ease-out; }
+@keyframes pop { from { transform: scale(.6); } }
+.score-row { display: flex; gap: 10px; align-items: center; justify-content: center; margin-bottom: 8px; }
+.scbox { background: rgba(255,255,255,.06); border-radius: 8px; padding: 4px 12px; text-align: center; min-width: 74px; }
+.scbox .k { font-size: 10px; color: var(--ink-3); letter-spacing: 1px; }
+.scbox .v { font-size: 18px; font-weight: 800; color: var(--gold); }
+</style>
+</head>
+<body>
+<script src="assets/common.js"></script>
+<script>
+'use strict';
+/* ================= 2048 核心逻辑（全局可测） ================= */
+const SIZE = 4;
+const COLORS = {
+  2: ['#eee4da', '#776e65'], 4: ['#ede0c8', '#776e65'], 8: ['#f2b179', '#fff'], 16: ['#f59563', '#fff'],
+  32: ['#f67c5f', '#fff'], 64: ['#f65e3b', '#fff'], 128: ['#edcf72', '#fff'], 256: ['#edcc61', '#fff'],
+  512: ['#edc850', '#fff'], 1024: ['#edc53f', '#fff'], 2048: ['#edc22e', '#fff'],
+  4096: ['#3c9997', '#fff'], 8192: ['#2ba1af', '#fff']
+};
+function newGrid() { return Array.from({ length: SIZE }, () => new Array(SIZE).fill(0)); }
+function spawnTile(g) {
+  const empty = [];
+  for (let y = 0; y < SIZE; y++) for (let x = 0; x < SIZE; x++) if (!g[y][x]) empty.push([x, y]);
+  if (!empty.length) return null;
+  const [x, y] = empty[Math.floor(C.rand() * empty.length)];
+  g[y][x] = C.rand() < 0.9 ? 2 : 4;
+  return { x, y };
+}
+/* 单行向左合并：返回 {row, gained, moved} */
+function slideRow(row) {
+  const f = row.filter(v => v);
+  const out = [];
+  let gained = 0;
+  for (let i = 0; i < f.length; i++) {
+    if (i + 1 < f.length && f[i] === f[i + 1]) { out.push(f[i] * 2); gained += f[i] * 2; i++; }
+    else out.push(f[i]);
+  }
+  while (out.length < SIZE) out.push(0);
+  return { row: out, gained };
+}
+function moveGrid(g, dir) {   // 0左 1上 2右 3下
+  let moved = false, gained = 0;
+  const ng = newGrid();
+  for (let i = 0; i < SIZE; i++) {
+    let line = [];
+    for (let j = 0; j < SIZE; j++) {
+      if (dir === 0) line.push(g[i][j]);
+      else if (dir === 2) line.push(g[i][SIZE - 1 - j]);
+      else if (dir === 1) line.push(g[j][i]);
+      else line.push(g[SIZE - 1 - j][i]);
+    }
+    const r = slideRow(line);
+    gained += r.gained;
+    for (let j = 0; j < SIZE; j++) {
+      const v = r.row[j];
+      if (dir === 0) ng[i][j] = v;
+      else if (dir === 2) ng[i][SIZE - 1 - j] = v;
+      else if (dir === 1) ng[j][i] = v;
+      else ng[SIZE - 1 - j][i] = v;
+    }
+    for (let j = 0; j < SIZE; j++) {
+      const old = dir === 0 ? g[i][j] : dir === 2 ? g[i][SIZE - 1 - j] : dir === 1 ? g[j][i] : g[SIZE - 1 - j][i];
+      if (old !== r.row[j]) moved = true;
+    }
+  }
+  return { grid: ng, gained, moved };
+}
+function canMove(g) {
+  for (let d = 0; d < 4; d++) if (moveGrid(g, d).moved) return true;
+  return false;
+}
+function gridScore(g) { let s = 0; for (const row of g) for (const v of row) s += v; return s; }
+/* AI：贪心期望（空格多 + 单调 + 大数靠角） */
+function aiDir(g) {
+  const evals = [0, 1, 2, 3].map(d => {
+    const r = moveGrid(g, d);
+    if (!r.moved) return { d, v: -1e9 };
+    let v = r.gained * 2 + emptyCount(r.grid) * 30 + cornerBonus(r.grid) + monoBonus(r.grid);
+    /* 2 层：对手随机放子后的最差局面 */
+    let worst = 1e9;
+    const empties = [];
+    for (let y = 0; y < SIZE; y++) for (let x = 0; x < SIZE; x++) if (!r.grid[y][x]) empties.push([x, y]);
+    const samples = Math.min(empties.length, 6);
+    for (let s = 0; s < samples; s++) {
+      const [x, y] = empties[s];
+      r.grid[y][x] = 2;
+      let bestReply = -1e9;
+      for (let d2 = 0; d2 < 4; d2++) {
+        const r2 = moveGrid(r.grid, d2);
+        if (r2.moved) bestReply = Math.max(bestReply, r2.gained + emptyCount(r2.grid) * 30);
+      }
+      r.grid[y][x] = 0;
+      worst = Math.min(worst, bestReply);
+    }
+    return { d, v: v + worst * 0.5 };
+  });
+  evals.sort((a, b) => b.v - a.v);
+  return evals[0].d;
+}
+function emptyCount(g) { let n = 0; for (const row of g) for (const v of row) if (!v) n++; return n; }
+function cornerBonus(g) {
+  const m = Math.max(...g.flat());
+  return (g[0][0] === m || g[0][3] === m || g[3][0] === m || g[3][3] === m) ? 60 : 0;
+}
+function monoBonus(g) {
+  let s = 0;
+  for (let y = 0; y < SIZE; y++) { let up = true, down = true; for (let x = 1; x < SIZE; x++) { if (g[y][x] > g[y][x - 1]) up = false; if (g[y][x] < g[y][x - 1]) down = false; } if (up || down) s += 20; }
+  return s;
+}
+
+/* ================= UI ================= */
+const shell = C.shell({ title: '2048', barActions: [
+  { label: '🔊', onClick: e => { const m = C.sfx.toggle(); e.target.textContent = m ? '🔇' : '🔊'; } },
+  { label: '玩法', onClick: () => C.modal({ title: '2048 · 玩法', html: '<p>滑动或方向键合并相同数字，目标 <b>2048</b>！合成翻倍积分。「AI代打」用期望搜索自动玩，「悔棋」可撤一步。</p><p>技巧：大数锁一角，保持整行单调递减。</p>' }) }
+]});
+let grid = newGrid(), prev = null, score = 0, best = C.store.get('2048.best', 0), over = false, won = false;
+const scoreRow = C.h('div', { class: 'score-row' });
+const scScore = C.h('div', { class: 'scbox' }, C.h('div', { class: 'k', text: '分数' }), C.h('div', { class: 'v', text: '0' }));
+const scBest = C.h('div', { class: 'scbox' }, C.h('div', { class: 'k', text: '最佳' }), C.h('div', { class: 'v', text: String(best) }));
+scoreRow.append(scScore, scBest);
+const gridEl = C.h('div', { id: 'grid' });
+const cells = [];
+for (let i = 0; i < 16; i++) { const c = C.h('div', { class: 'cell' }); cells.push(c); gridEl.appendChild(c); }
+shell.main.append(scoreRow, gridEl);
+
+function render(newTiles) {
+  for (let y = 0; y < SIZE; y++) for (let x = 0; x < SIZE; x++) {
+    const c = cells[y * 4 + x];
+    const v = grid[y][x];
+    if (v) {
+      const [bg, fg] = COLORS[v] || ['#3c3a32', '#fff'];
+      c.style.background = bg;
+      c.style.color = fg;
+      c.style.fontSize = v >= 1024 ? 'clamp(16px,6vw,24px)' : v >= 128 ? 'clamp(20px,7vw,28px)' : 'clamp(24px,8vw,32px)';
+      c.textContent = v;
+      if (newTiles && newTiles.some(t => t.x === x && t.y === y)) { c.classList.remove('pop'); void c.offsetWidth; c.classList.add('pop'); }
+    } else {
+      c.style.background = 'rgba(255,255,255,.04)';
+      c.textContent = '';
+    }
+  }
+  scScore.lastChild.textContent = String(score);
+  scBest.lastChild.textContent = String(best);
+  setStatus(over ? (won ? '<span class="win">达成 2048！继续冲更高</span>' : '<span class="lose">无法移动 · 游戏结束</span>') : `分数 ${score} · 滑动或方向键`);
+}
+function setStatus(html) { shell.status.innerHTML = html; }
+function doMove(dir) {
+  if (over) return;
+  const r = moveGrid(grid, dir);
+  if (!r.moved) { C.sfx.bad(); return; }
+  prev = { grid: grid.map(row => row.slice()), score };
+  grid = r.grid;
+  score += r.gained;
+  if (r.gained) C.sfx.place(); else C.sfx.click();
+  const nt = spawnTile(grid);
+  if (score > best) { best = score; C.store.set('2048.best', best); }
+  if (!won && grid.flat().includes(2048)) { won = true; C.sfx.win(); }
+  if (!canMove(grid)) { over = true; C.sfx.lose(); }
+  render(nt ? [nt] : []);
+}
+gridEl.addEventListener('pointerdown', e => touchStart = C.evPos(e, gridEl));
+let touchStart = null;
+gridEl.addEventListener('pointerup', e => {
+  if (!touchStart) return;
+  const p = C.evPos(e, gridEl);
+  const dx = p.x - touchStart.x, dy = p.y - touchStart.y;
+  touchStart = null;
+  if (Math.max(Math.abs(dx), Math.abs(dy)) < 18) return;
+  doMove(Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? 2 : 0) : (dy > 0 ? 3 : 1));
+});
+window.addEventListener('keydown', e => {
+  const map = { ArrowLeft: 0, ArrowUp: 1, ArrowRight: 2, ArrowDown: 3, a: 0, w: 1, d: 2, s: 3 };
+  const dir = map[e.key];
+  if (dir !== undefined) { e.preventDefault(); doMove(dir); }
+});
+let aiTimer = null;
+function aiStep() {
+  if (over || !aiOn) return;
+  doMove(aiDir(grid));
+  aiTimer = setTimeout(aiStep, 130);
+}
+let aiOn = false;
+function toggleAI() {
+  aiOn = !aiOn;
+  refreshActions();
+  if (aiOn) aiStep(); else clearTimeout(aiTimer);
+}
+function refreshActions() {
+  shell.actions.textContent = '';
+  shell.actions.appendChild(C.h('button', { class: 'btn primary', text: '新开局', onclick: newGame }));
+  shell.actions.appendChild(C.h('button', { class: 'btn' + (aiOn ? ' primary' : ''), text: aiOn ? '⏸ 停止AI' : '🤖 AI代打', onclick: toggleAI }));
+  shell.actions.appendChild(C.h('button', { class: 'btn ghost', text: '悔棋', onclick: () => {
+    if (!prev || over) return;
+    grid = prev.grid; score = prev.score; prev = null;
+    render();
+  } }));
+}
+function newGame() {
+  grid = newGrid(); score = 0; over = false; prev = null;
+  aiOn = false; clearTimeout(aiTimer);
+  spawnTile(grid); spawnTile(grid);
+  refreshActions();
+  render();
+}
+newGame();
+</script>
+</body>
+</html>

@@ -92,15 +92,20 @@ h1, h2, h3, p { margin: 0; }
 
 .statusbar {
   flex: 0 0 auto; text-align: center; padding: 4px 12px 2px;
-  font-size: 13px; color: var(--ink-2); min-height: 22px;
+  font-size: 13px; color: var(--ink-2);
+  height: 46px; max-height: 46px; overflow: hidden;               /* 固定高：防棋盘上下抖动 */
+  display: flex; align-items: center; justify-content: center;
 }
+.statusbar > * { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; }
 .statusbar b { color: var(--gold); font-weight: 700; }
 .statusbar .win { color: var(--green); }
 .statusbar .lose { color: var(--red-2); }
 
 .actions {
-  flex: 0 0 auto; display: flex; gap: 8px; justify-content: center; flex-wrap: wrap;
+  flex: 0 0 auto; display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; align-content: flex-start;
+  min-height: 96px;                                                /* 固定最小高：防按钮换行顶动棋盘 */
   padding: 8px calc(10px + var(--safe-r)) calc(10px + var(--safe-b)) calc(10px + var(--safe-l));
+  overflow: hidden;
 }
 
 /* ---------- 按钮 ---------- */

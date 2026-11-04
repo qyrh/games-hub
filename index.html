@@ -47,7 +47,7 @@
 <div class="hero">
   <div class="logo">🎴</div>
   <h1>棋牌游戏中心</h1>
-  <p>强 AI 对弈 · 残局挑战 · 全部离线可玩</p>
+  <p>强 AI 对弈 · 残局挑战 · 22 款游戏</p>
 </div>
 <div id="cats"></div>
 <div class="foot">AI 与残局生成全部在浏览器本地实时运算 · 关机不灭：<b>qyrh.github.io/games-hub</b><br>象棋/国象开局库由 chessdb.cn 云端提供 · 手机横竖屏皆宜 · 触控优化</div>
@@ -77,6 +77,17 @@ const CATS = [
   ]},
   { name: '麻将馆', games: [
     { id:'mahjong',   icon:'🀄', name:'多规则麻将', desc:'立直日麻 / 广东 / 国标 / 血战到底', tags:['四规则','听牌残局'], ready:true }
+  ]},
+  { name: '街机休闲', games: [
+    { id:'2048',      icon:'🔢', name: '2048',      desc: '期望搜索 AI 代打，冲 2048 与更高', tags:['经典','AI代打'], ready:true },
+    { id:'hex',       icon:'⬡', name: '六贯棋',    desc: '必分胜负连界博弈，蒙特卡罗 + 桥形保护', tags:['经典','MC AI'], ready:true },
+    { id:'connect4',  icon:'🔴', name: '重力四子棋', desc: '9 层深搜 + 置换表，攻防窗口估值', tags:['经典','强AI'], ready:true },
+    { id:'minesweeper', icon:'💣', name: '扫雷对战', desc: '与约束推理 AI 对翻抢分，三命对决', tags:['推理','对战'], ready:true },
+    { id:'suika',     icon:'🪐', name: '合成星球',  desc: '物理合成：陨石一路进化到黑洞', tags:['物理','创意'], ready:true },
+    { id:'sheep',     icon:'🐑', name: '羊了个羊',  desc: '叠层三消 · 三道具 · 无尽关卡', tags:['休闲','闯关'], ready:true },
+    { id:'flappy',    icon:'🎋', name: '跳柱子',    desc: '竹林飞跃，间隙渐窄速度渐快', tags:['街机','手速'], ready:true },
+    { id:'mario',     icon:'🍄', name: '冒险小子',  desc: '三关平台跳跃：踩敌吃币夺旗', tags:['平台','闯关'], ready:true },
+    { id:'wukong',    icon: '🐒', name: '悟空战纪',  desc: '黑神话同人竖切片：三 Boss 连战', tags:['动作','Boss战'], ready:true }
   ]}
 ];
 const cats = document.getElementById('cats');

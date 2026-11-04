@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#0a2a25">
+<title>重力四子棋 · Connect 4</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230f4038'/%3E%3Ccircle cx='20' cy='24' r='8' fill='%23e5484d'/%3E%3Ccircle cx='44' cy='24' r='8' fill='%23e5484d'/%3E%3Ccircle cx='32' cy='44' r='8' fill='%23f0c674'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="assets/style.css">
+<style>
+#boardBox { position: relative; line-height: 0; }
+.colHit { position: absolute; top: 0; bottom: 0; }
+.drop-hint { position: absolute; top: -26px; border-radius: 50%; pointer-events: none; display: none; }
+</style>
+</head>
+<body>
+<script src="assets/common.js"></script>
+<script>
+'use strict';
+/* ================= 重力四子棋核心（全局可测） =================
+   7列×6行。bd 为 42 数组，重力下落。红=1(玩家) 蓝=2(AI) */
+const COLS = 7, ROWS = 6, MATE = 1000000;
+function newState() { return { bd: new Uint8Array(42), turn: 1, h: [0, 0, 0, 0, 0, 0, 0], winner: 0 }; }
+function dropRow(s, col) { return ROWS - 1 - s.h[col]; }
+function legalCols(s) { const out = []; for (let c = 0; c < COLS; c++) if (s.h[c] < ROWS) out.push(c); return out; }
+function applyDrop(s, col) {   /* 返回 {row} */
+  const row = dropRow(s, col);
+  const color = s.turn;
+  s.bd[row * COLS + col] = color;
+  s.h[col]++;
+  if (winsAt(s.bd, row, col, color)) s.winner = color;
+  s.turn = 3 - s.turn;
+  return row;
+}
+function undoDrop(s, col, row) {
+  s.bd[row * COLS + col] = 0;
+  s.h[col]--;
+  s.winner = 0;
+  s.turn = 3 - s.turn;
+}
+/* 落子(col,row,color) 是否连四 */
+function winsAt(bd, row, col, color) {
+  const dirs = [[0, 1], [1, 0], [1, 1], [1, -1]];
+  for (const [dr, dc] of dirs) {
+    let cnt = 1;
+    for (const sgn of [1, -1]) {
+      let r = row + dr * sgn, c = col + dc * sgn;
+      while (r >= 0 && r < ROWS && c >= 0 && c < COLS && bd[r * COLS + c] === color) { cnt++; r += dr * sgn; c += dc * sgn; }
+    }
+    if (cnt >= 4) return true;
+  }
+  return false;
+}
+function overFn(s) {
+  /* 已有胜者：行动方（落后手）视角为负 */
+  if (s.winner) return 'L';
+  return null;
+}
+/* 评估：四窗口扫描（行动方视角） */
+function evaluate(s) {
+  const bd = s.bd, me = s.turn, op = 3 - me;
+  let score = 0;
+  const LINES = [];
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    if (c + 3 < COLS) LINES.push([r * COLS + c, r * COLS + c + 1, r * COLS + c + 2, r * COLS + c + 3]);
+    if (r + 3 < ROWS) LINES.push([r * COLS + c, (r + 1) * COLS + c, (r + 2) * COLS + c, (r + 3) * COLS + c]);
+    if (r + 3 < ROWS && c + 3 < COLS) LINES.push([r * COLS + c, (r + 1) * COLS + c + 1, (r + 2) * COLS + c + 2, (r + 3) * COLS + c + 3]);
+    if (r + 3 < ROWS && c - 3 >= 0) LINES.push([r * COLS + c, (r + 1) * COLS + c - 1, (r + 2) * COLS + c - 2, (r + 3) * COLS + c - 3]);
+  }
+  const W = [0, 1, 8, 64];
+  for (const L of LINES) {
+    let mine = 0, theirs = 0;
+    for (const p of L) { const v = bd[p]; if (v === me) mine++; else if (v === op) theirs++; }
+    if (mine && !theirs) score += W[mine];
+    else if (theirs && !mine) score -= W[theirs] * 1.15;
+  }
+  /* 中心列加成 */
+  for (let r = 0; r < ROWS; r++) {
+    const v = bd[r * COLS + 3];
+    if (v === me) score += 4; else if (v === op) score -= 4;
+  }
+  return score;
+}
+const TT4 = new Map(), HIST4 = new Map();
+function makeSearch(state, opt) {
+  return C.search({
+    root: state,
+    moves: s => legalCols(s).map(c => ({ c })),
+    apply: (s, m) => { m.row = dropRow(s, m.c); applyDrop(s, m.c); },
+    undo: (s, m) => undoDrop(s, m.c, m.row),
+    evaluate, over: overFn,
+    noMoves: () => 'D',
+    order: (s, ms) => { ms.sort((a, b) => Math.abs(3 - b.c) - Math.abs(3 - a.c)); return ms; },
+    hash: s => { let h = 0; for (let i = 0; i < 42; i++) h = (Math.imul(h, 5) + s.bd[i]) | 0; return h ^ s.turn ^ (s.winner * 7919); },
+    moveKey: m => 'c' + m.c,
+    tt: TT4, hist: HIST4, killers: [],
+    maxDepth: opt.depth, timeMs: opt.timeMs, noise: opt.noise || 0,
+    clone: s => ({ bd: s.bd.slice(), turn: s.turn, h: s.h.slice(), winner: s.winner }),
+    fastRoot: false
+  });
+}
+const LEVELS = {
+  easy:   { label: '新手', depth: 2, timeMs: 120, noise: 55 },
+  normal: { label: '中等', depth: 4, timeMs: 300 },
+  hard:   { label: '困难', depth: 6, timeMs: 800 },
+  master: { label: '大师', depth: 9, timeMs: 1400 }
+};
+
+/* ================= UI ================= */
+const shell = C.shell({ title: '重力四子棋', barActions: [
+  { label: '🔊', onClick: e => { const m = C.sfx.toggle(); e.target.textContent = m ? '🔇' : '🔊'; } },
+  { label: '玩法', onClick: () => C.modal({ title: '重力四子棋 · 玩法', html: '<p>7×6 棋盘，棋子受重力落到底部。任意方向<b>连成四子</b>即胜。你执红先行。</p><p>AI：α-β 深搜 + 置换表（大师 9 层）+ 中心优先 + 攻防窗口估值。</p>' }) }
+]});
+let state = newState(), hist = [], busy = false, over = false;
+let diffKey = C.store.get('c4.diff', 'hard');
+let CELL = 46, PAD2 = 10, BW = 340, BH = 296;
+const boardBox = C.h('div', { id: 'boardBox' });
+const canvas = C.h('canvas', { class: 'board' });
+boardBox.appendChild(canvas);
+const hint = C.h('div', { class: 'drop-hint' });
+boardBox.appendChild(hint);
+shell.main.appendChild(boardBox);
+
+function layout() {
+  BW = Math.min(window.innerWidth - 26, 400, (window.innerHeight - 230) * 7 / 6);
+  CELL = BW / 7;
+  BH = CELL * 6;
+  BW = CELL * 7;
+  const dpr = Math.min(devicePixelRatio || 1, 2.5);
+  canvas.width = BW * dpr; canvas.height = BH * dpr;
+  canvas.style.width = BW + 'px'; canvas.style.height = BH + 'px';
+  canvas.getContext('2d').setTransform(dpr, 0, 0, dpr, 0, 0);
+  draw();
+}
+window.addEventListener('resize', () => { const vw = innerWidth, vh = innerHeight; if (vw === (window.__lvw||0) && Math.abs(vh-(window.__lvh||0))<140) return; window.__lvw=vw; window.__lvh=vh; layout(); });
+
+function draw(animCol, animRow, t) {
+  const ctx = canvas.getContext('2d');
+  const g = ctx.createLinearGradient(0, 0, 0, BH);
+  g.addColorStop(0, '#2a5e8c'); g.addColorStop(1, '#1d486e');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, BW, BH);
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    const v = state.bd[r * COLS + c];
+    const x = c * CELL + CELL / 2, y = r * CELL + CELL / 2;
+    ctx.fillStyle = '#0d1b2a';
+    ctx.beginPath(); ctx.arc(x, y, CELL * 0.4, 0, 7); ctx.fill();
+    if (v) {
+      const gg = ctx.createRadialGradient(x - CELL * .12, y - CELL * .14, 2, x, y, CELL * .38);
+      if (v === 1) { gg.addColorStop(0, '#ff9b9e'); gg.addColorStop(1, '#d33a3f'); }
+      else { gg.addColorStop(0, '#a3d4ff'); gg.addColorStop(1, '#2a6db5'); }
+      ctx.fillStyle = gg;
+      ctx.beginPath(); ctx.arc(x, y, CELL * 0.38, 0, 7); ctx.fill();
+    }
+  }
+  /* 最后落子标记 */
+  if (hist.length) {
+    const m = hist[hist.length - 1];
+    const x = m.c * CELL + CELL / 2, y = m.row * CELL + CELL / 2;
+    ctx.strokeStyle = 'rgba(240,198,116,.95)'; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.arc(x, y, CELL * 0.22, 0, 7); ctx.stroke();
+  }
+}
+canvas.addEventListener('pointermove', e => {
+  if (over || busy || state.turn !== 1) return;
+  const p = C.evPos(e, canvas);
+  const c = Math.floor(p.x / CELL);
+  if (c < 0 || c >= COLS || state.h[c] >= ROWS) { hint.style.display = 'none'; return; }
+  hint.style.display = 'block';
+  hint.style.width = hint.style.height = CELL * 0.6 + 'px';
+  hint.style.left = c * CELL + CELL * 0.2 + 'px';
+  hint.style.background = 'radial-gradient(circle at 35% 30%, #ff9b9e, #d33a3f)';
+});
+canvas.addEventListener('pointerleave', () => hint.style.display = 'none');
+canvas.addEventListener('pointerdown', e => {
+  if (over || busy || state.turn !== 1) return;
+  const p = C.evPos(e, canvas);
+  const c = Math.floor(p.x / CELL);
+  if (c < 0 || c >= COLS || state.h[c] >= ROWS) return;
+  play(c);
+});
+function setStatus(html) { shell.status.innerHTML = html; }
+function play(c) {
+  const row = applyDrop(state, c);
+  hist.push({ c, row });
+  C.sfx.place();
+  draw();
+  if (winsAt(state.bd, row, c, 1)) return endGame(1);
+  if (!legalCols(state).length) return endGame(0);
+  setTimeout(aiTurn, 100);
+}
+function aiTurn() {
+  if (over) return;
+  busy = true;
+  setStatus('AI <span class="thinking">思考中<div class="dots"></div></span>');
+  setTimeout(() => {
+    const lv = LEVELS[diffKey];
+    const res = makeSearch(state, lv);
+    let c = res.move && res.move.c;
+    if (c === undefined) c = legalCols(state)[0];
+    busy = false;
+    const row = applyDrop(state, c);
+    hist.push({ c, row });
+    C.sfx.place();
+    draw();
+    if (winsAt(state.bd, row, c, 2)) return endGame(2);
+    if (!legalCols(state).length) return endGame(0);
+    setStatus(`轮到你 · AI 深度${res.depth} ${res.nodes}节点${res.ttHits ? ` TT${res.ttHits}` : ''} ${res.ms}ms`);
+  }, 60);
+}
+function endGame(winner) {
+  over = true;
+  draw();
+  if (!winner) { setStatus('棋盘已满 · 平局'); C.result({ win: false, title: '🤝 平局', again: newGame }); return; }
+  setStatus(winner === 1 ? '<span class="win">红方连四！</span>' : '<span class="lose">AI 连四获胜</span>');
+  C.result({ win: winner === 1, title: winner === 1 ? '🎉 四连达成' : '💀 AI 四连', again: newGame });
+}
+function refreshActions() {
+  shell.actions.textContent = '';
+  shell.actions.appendChild(C.h('button', { class: 'btn primary', text: '新对局', onclick: newGame }));
+  shell.actions.appendChild(C.h('button', { class: 'btn ghost', text: `难度·${LEVELS[diffKey].label}`, onclick: () => {
+    const ks = Object.keys(LEVELS);
+    diffKey = ks[(ks.indexOf(diffKey) + 1) % ks.length];
+    C.store.set('c4.diff', diffKey);
+    refreshActions();
+  } }));
+  shell.actions.appendChild(C.h('button', { class: 'btn ghost', text: '悔棋', onclick: () => {
+    if (busy || over || !hist.length) return;
+    for (let k = 0; k < 2 && hist.length; k++) { const m = hist.pop(); undoDrop(state, m.c, m.row); }
+    draw();
+  } }));
+}
+function newGame() {
+  state = newState(); hist = []; over = false; busy = false;
+  refreshActions(); layout();
+  setStatus('你执红先行 · 点击任意列落下');
+}
+newGame();
+</script>
+</body>
+</html>

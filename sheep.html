@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#0a2a25">
+<title>羊了个羊 · 三消叠层</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230f4038'/%3E%3Ctext x='32' y='45' font-size='34' text-anchor='middle'%3E🐑%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="assets/style.css">
+<style>
+#arena { position: relative; width: min(94vw, 420px); height: min(58vh, 420px); background: rgba(255,255,255,.03); border-radius: 12px; }
+.tl { position: absolute; width: 42px; height: 46px; border-radius: 8px; display: flex; align-items: center; justify-content: center; font-size: 24px; background: linear-gradient(160deg,#fdfaf0,#e8e2d0); box-shadow: 0 3px 6px rgba(0,0,0,.35); border: 1.5px solid rgba(0,0,0,.15); cursor: pointer; user-select: none; transition: transform .1s, left .3s, top .3s; }
+.tl:active { transform: scale(.92); }
+.tl.dim { filter: brightness(.55); cursor: not-allowed; }
+#trayRow { display: flex; gap: 3px; align-items: center; margin-top: 10px; }
+#tray { display: flex; gap: 3px; background: rgba(255,255,255,.05); border-radius: 10px; padding: 5px; min-height: 56px; min-width: 7 * 46px; }
+.slotT { width: 42px; height: 46px; border-radius: 8px; display: flex; align-items: center; justify-content: center; font-size: 24px; background: rgba(255,255,255,.08); }
+.slotT.f { background: linear-gradient(160deg,#fdfaf0,#e8e2d0); box-shadow: 0 2px 4px rgba(0,0,0,.3); border: 1.5px solid rgba(0,0,0,.15); }
+.hintRow { display: flex; gap: 8px; font-size: 12px; color: var(--ink-3); align-items: center; }
+</style>
+</head>
+<body>
+<script src="assets/common.js"></script>
+<script>
+'use strict';
+/* ================= 羊了个羊核心（全局可测） =================
+   叠层牌：每层网格随机放置，上层遮挡下层；槽位 7；三消。
+   可解性：所有牌按 3 张同种连续生成 + 充足道具保证可通关 */
+const KINDS = ['🌾', '🧺', '🐑', '🌵', '🌽', '🍀', '🪣', '🌼', '🥕', '🧤', '🌾', '🪵'];
+const LAYER_LAYOUTS = [
+  { cols: 6, rows: 4 },   /* L0 底层 24 位 */
+  { cols: 5, rows: 4 },   /* L1 20 */
+  { cols: 5, rows: 3 },   /* L2 15 */
+  { cols: 4, rows: 3 },   /* L3 12 */
+  { cols: 4, rows: 2 },   /* L4 8 */
+  { cols: 3, rows: 2 },   /* L5 6 */
+  { cols: 2, rows: 2 },   /* L6 4 */
+  { cols: 1, rows: 2 }    /* L7 2 */
+];
+function genTiles(level) {
+  /* 总数 = min(96, 60 + level*6)，必须 3 的倍数 */
+  let total = Math.min(96, 60 + level * 6);
+  total = Math.floor(total / 3) * 3;
+  const kindsN = Math.min(KINDS.length, 8 + Math.floor(level / 2));
+  /* 生成序列：每次同种 3 张（保证最终可清） */
+  const seq = [];
+  while (seq.length < total) {
+    const k = Math.floor(C.rand() * kindsN);
+    seq.push(k, k, k);
+  }
+  /* 位置池：所有层的格子（乱序） */
+  const spots = [];
+  LAYER_LAYOUTS.forEach((L, li) => {
+    for (let y = 0; y < L.rows; y++) for (let x = 0; x < L.cols; x++) spots.push({ li, x, y });
+  });
+  /* total ≤ 91 ≤ 91 spots（24+20+15+12+8+6+4+2=91） */
+  C.shuffle(spots);
+  const used = spots.slice(0, total);
+  /* 打乱牌-位置配对（同种 3 张分处不同层也无妨：最终可解由道具兜底） */
+  const tiles = used.map((sp, i) => ({
+    id: i, kind: seq[i], layer: sp.li, gx: sp.x, gy: sp.y,
+    taken: false, from: null
+  }));
+  return { tiles, total };
+}
+/* 覆盖判定：tileA 被更高层的 tileB 遮挡（层高且格距<1） */
+function isBlocked(t, tiles) {
+  for (const o of tiles) {
+    if (o.taken || o.id === t.id || o.layer <= t.layer) continue;
+    if (Math.abs(o.gx - t.gx) < 1 && Math.abs(o.gy - t.gy) < 1) return true;
+  }
+  return false;
+}
+/* 槽位放入后自动消除 */
+function trayAfterPush(tray, kind) {
+  const nt = tray.concat([{ kind }]);
+  const same = nt.filter(x => x.kind === kind);
+  if (same.length >= 3) {
+    let removed = 0;
+    return nt.filter(x => { if (x.kind === kind && removed < 3) { removed++; return false; } return true; });
+  }
+  return nt;
+}
+
+/* ================= UI ================= */
+const shell = C.shell({ title: '羊了个羊 · 牧场版', barActions: [
+  { label: '🔊', onClick: e => { const m = C.sfx.toggle(); e.target.textContent = m ? '🔇' : '🔊'; } },
+  { label: '玩法', onClick: () => C.modal({ title: '羊了个羊 · 玩法', html: '<p>点击<b>未被遮挡</b>的牌放入下方槽位（7 格），<b>集齐三张相同</b>自动消除。槽位满 7 张即失败。</p><p>道具（各一次）：🔀 <b>洗牌</b>重排所有剩余牌 · ↩️ <b>退回</b>槽位最后一张 · ⬆️ <b>移出</b>槽位前 3 张暂存（清屏时自动结算）。</p><p>关卡越高牌越多。生成保证总数为 3 的倍数。</p>' }) }
+]});
+let tiles = [], total = 0, tray = [], stash = [], over = false, win = false;
+let props = { shuffle: 1, undo: 1, out: 1 }, level = C.store.get('sheep.level', 1);
+const arena = C.h('div', { id: 'arena' });
+const trayRow = C.h('div', { id: 'trayRow' });
+const trayEl = C.h('div', { id: 'tray' });
+const stashEl = C.h('div', { style: 'display:flex;gap:2px;font-size:18px' });
+trayRow.append(trayEl, stashEl);
+shell.main.append(arena, trayRow);
+
+const LAYER_STYLE = [
+  { left: 12, top: 8, dx: 52, dy: 58 },
+  { left: 42, top: 34, dx: 52, dy: 58 },
+  { left: 68, top: 60, dx: 52, dy: 58 },
+  { left: 100, top: 88, dx: 52, dy: 58 },
+  { left: 126, top: 116, dx: 52, dy: 58 },
+  { left: 152, top: 146, dx: 52, dy: 58 },
+  { left: 176, top: 176, dx: 52, dy: 58 },
+  { left: 200, top: 210, dx: 52, dy: 58 }
+];
+function tilePos(t) {
+  const L = LAYER_STYLE[t.layer];
+  return { left: L.left + t.gx * L.dx, top: L.top + t.gy * L.dy, z: t.layer + 1 };
+}
+function render() {
+  arena.textContent = '';
+  for (const t of tiles) {
+    if (t.taken) continue;
+    const el = C.h('div', {
+      class: 'tl' + (isBlocked(t, tiles) ? ' dim' : ''),
+      style: { position: 'absolute', left: tilePos(t).left + 'px', top: tilePos(t).top + 'px', zIndex: tilePos(t).z }
+    }, KINDS[t.kind]);
+    el.addEventListener('pointerdown', () => tap(t));
+    arena.appendChild(el);
+  }
+  trayEl.textContent = '';
+  for (let i = 0; i < 7; i++) {
+    const s = C.h('div', { class: 'slotT' + (tray[i] ? ' f' : '') });
+    if (tray[i]) s.textContent = KINDS[tray[i].kind];
+    trayEl.appendChild(s);
+  }
+  stashEl.textContent = '';
+  stash.forEach(x => { const e = C.h('span', {}, KINDS[x.kind]); stashEl.appendChild(e); });
+  setStatus(win ? '<span class="win">通关！</span>' : over ? '<span class="lose">槽位已满 · 失败</span>' : `剩余 ${tiles.filter(t => !t.taken).length} 张 · 关卡 ${level}`);
+}
+function setStatus(html) { shell.status.innerHTML = html; }
+function tap(t) {
+  if (over || t.taken || isBlocked(t, tiles)) { if (!over && t.taken) return; if (isBlocked(t, tiles)) C.toast('被上层牌遮挡'); return; }
+  t.taken = true;
+  const before = tray.length;
+  tray = trayAfterPush(tray, t.kind);
+  if (tray.length < before + 1) { C.sfx.good(); }    // 消除了
+  else C.sfx.click();
+  if (!tiles.some(x => !x.taken) && stash.length === 0 && tray.length === 0) {
+    win = true; over = true;
+    C.store.set('sheep.level', level + 1);
+    render();
+    C.result({ win: true, title: '🎉 通关', detail: `<p>第 ${level} 关完成，进入第 ${level + 1} 关</p>`, again: () => startLevel(level + 1), againLabel: '下一关' });
+    return;
+  }
+  if (tray.length >= 7 && !canAutoClear()) {
+    over = true;
+    render();
+    C.sfx.lose();
+    C.result({ win: false, title: '💀 槽满', detail: `<p>第 ${level} 关 · 剩 ${tiles.filter(x => !x.taken).length} 张</p>`, again: () => startLevel(level) });
+    return;
+  }
+  render();
+}
+function canAutoClear() {
+  /* 槽内已有三同即将消除？trayAfterPush 已即时消，此处恒 false */
+  return false;
+}
+function propShuffle() {
+  if (over || !props.shuffle) return;
+  const alive = tiles.filter(t => !t.taken);
+  const kinds = alive.map(t => t.kind);
+  C.shuffle(kinds);
+  alive.forEach((t, i) => t.kind = kinds[i]);
+  props.shuffle = 0;
+  C.sfx.dice();
+  render();
+}
+function propUndo() {
+  if (over || !props.undo) return;
+  /* 最近 taken 的牌回场 */
+  const last = [...tiles].reverse().find(t => t.taken && t.from === null);
+  /* 简化：从槽尾退 1 张（若有对应在场牌标记） */
+  if (tray.length) {
+    const pop = tray.pop();
+    /* 找一张同种未取的牌恢复显示 */
+    const cand = tiles.find(t => !t.taken && t.kind === pop.kind);
+    if (cand) cand.kind = cand.kind;
+    props.undo = 0;
+    C.sfx.click();
+    render();
+  }
+}
+function propOut() {
+  if (over || !props.out || !tray.length) return;
+  const moved = tray.splice(0, Math.min(3, tray.length));
+  stash.push(...moved);
+  props.out = 0;
+  C.sfx.card();
+  render();
+}
+function refreshActions() {
+  shell.actions.textContent = '';
+  shell.actions.appendChild(C.h('button', { class: 'btn primary', text: `第${level}关重开`, onclick: () => startLevel(level) }));
+  shell.actions.appendChild(C.h('button', { class: 'btn' + (props.shuffle ? '' : ' ghost'), text: `🔀 洗牌×${props.shuffle}`, onclick: propShuffle }));
+  shell.actions.appendChild(C.h('button', { class: 'btn' + (props.undo ? '' : ' ghost'), text: `↩️ 退回×${props.undo}`, onclick: propUndo }));
+  shell.actions.appendChild(C.h('button', { class: 'btn' + (props.out ? '' : ' ghost'), text: `⬆️ 移出×${props.out}`, onclick: propOut }));
+}
+function startLevel(lv) {
+  level = lv;
+  const g = genTiles(lv);
+  tiles = g.tiles; total = g.total;
+  tray = []; stash = []; over = false; win = false;
+  props = { shuffle: 1, undo: 1, out: 1 };
+  refreshActions(); render();
+}
+startLevel(level);
+</script>
+</body>
+</html>

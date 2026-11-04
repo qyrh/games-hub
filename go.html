@@ -425,7 +425,12 @@ function layout() {
   canvas.getContext('2d').setTransform(dpr, 0, 0, dpr, 0, 0);
   draw();
 }
-window.addEventListener('resize', layout);
+window.addEventListener('resize', () => {
+  const vw2 = window.innerWidth, vh2 = window.innerHeight;
+  if (vw2 === (window.__lvw || 0) && Math.abs(vh2 - (window.__lvh || 0)) < 140) return;   /* 地址栏收展防抖 */
+  window.__lvw = vw2; window.__lvh = vh2;
+  layout();
+});
 const px = x => PAD + x * CELL, py = y => PAD + y * CELL;
 
 function draw() {

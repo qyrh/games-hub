@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#0a2a25">
+<title>跳柱子 · 竹林飞跃</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230f4038'/%3E%3Ctext x='32' y='45' font-size='34' text-anchor='middle'%3E🎋%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<script src="assets/common.js"></script>
+<script>
+'use strict';
+/* ================= 跳柱子（Flappy 结构 · 竹林主题） ================= */
+const shell = C.shell({ title: '跳柱子 · 竹林', barActions: [
+  { label: '🔊', onClick: e => { const m = C.sfx.toggle(); e.target.textContent = m ? '🔇' : '🔊'; } },
+  { label: '玩法', onClick: () => C.modal({ title: '跳柱子 · 玩法', html: '<p>点击/按空格让小猴<canvas向上跳>，穿过竹柱间隙得分。碰柱或落地即结束。柱间隙随分数逐渐变窄，速度渐快。</p>' }) }
+]});
+const W = 360, H = 480, GROUND = 54, BIRD_R = 15, GAP0 = 168, GAP_MIN = 128, SPEED0 = 150;
+let bird, poles, score, best = C.store.get('flap.best', 0), over = false, started = false, speed, tPrev = 0, tick = 0;
+const wrap = C.h('div', {});
+const canvas = C.h('canvas', { class: 'board' });
+wrap.appendChild(canvas);
+shell.main.appendChild(wrap);
+let SCALE = 1, CW = W, CH = H;
+
+function layout() {
+  CW = Math.min(window.innerWidth - 24, 400);
+  SCALE = CW / W;
+  CH = H * SCALE;
+  const dpr = Math.min(devicePixelRatio || 1, 2.5);
+  canvas.width = CW * dpr; canvas.height = CH * dpr;
+  canvas.style.width = CW + 'px'; canvas.style.height = CH + 'px';
+  canvas.getContext('2d').setTransform(dpr * SCALE, 0, 0, dpr * SCALE, 0, 0);
+}
+window.addEventListener('resize', () => { const vw = innerWidth, vh = innerHeight; if (vw === (window.__lvw||0) && Math.abs(vh-(window.__lvh||0))<140) return; window.__lvw=vw; window.__lvh=vh; layout(); });
+
+function reset() {
+  bird = { y: H / 2, v: 0 };
+  poles = [];
+  score = 0; over = false; started = false; speed = SPEED0;
+  for (let i = 0; i < 3; i++) poles.push(makePole(W + 60 + i * 190));
+  refreshActions();
+}
+function makePole(x) {
+  const gap = Math.max(GAP_MIN, GAP0 - score * 1.2);
+  const cy = 90 + C.rand() * (H - GROUND - 180 - gap + 40);
+  return { x, cy, gap, passed: false };
+}
+function flap() {
+  if (over) return;
+  started = true;
+  bird.v = -320;
+  C.sfx.click();
+}
+canvas.addEventListener('pointerdown', flap);
+window.addEventListener('keydown', e => { if (e.code === 'Space' || e.code === 'ArrowUp') { e.preventDefault(); flap(); } });
+
+function step(dt) {
+  if (!started || over) return;
+  speed = SPEED0 + score * 2.4;
+  bird.v += 950 * dt;
+  bird.y += bird.v * dt;
+  for (const p of poles) {
+    p.x -= speed * dt;
+    if (p.x < -46) {
+      Object.assign(p, makePole(W + 40));
+      /* 保持相对顺序：最左重生成到最右 */
+      const maxR = Math.max(...poles.filter(q => q !== p).map(q => q.x));
+      if (p.x < maxR) p.x = maxR + 190;
+    }
+    if (!p.passed && p.x + 20 < 80 - BIRD_R) {
+      p.passed = true;
+      score++;
+      C.sfx.good();
+    }
+    /* 碰撞：柱宽 40，柱心 x */
+    const bx = 80;
+    if (bx + BIRD_R > p.x - 20 && bx - BIRD_R < p.x + 20) {
+      if (bird.y - BIRD_R < p.cy - p.gap / 2 || bird.y + BIRD_R > p.cy + p.gap / 2) return die();
+    }
+  }
+  if (bird.y + BIRD_R > H - GROUND) return die();
+  if (bird.y - BIRD_R < -40) { bird.y = -40 + BIRD_R; bird.v = 0; }
+}
+function die() {
+  over = true;
+  C.sfx.lose();
+  if (score > best) { best = score; C.store.set('flap.best', best); }
+  setTimeout(() => C.result({ win: false, title: '🐒 栽了！', detail: `<p style="text-align:center">本局 ${score} 分 · 最佳 ${best}</p>`, again: () => { reset(); } }), 400);
+}
+function setStatus(html) { shell.status.innerHTML = html; }
+function draw() {
+  const ctx = canvas.getContext('2d');
+  /* 竹林晨雾背景 */
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#1a3a2f'); g.addColorStop(.7, '#0e241d'); g.addColorStop(1, '#0a1a15');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+  /* 远景竹 */
+  ctx.fillStyle = 'rgba(255,255,255,.04)';
+  for (let i = 0; i < 8; i++) ctx.fillRect((i * 80 + (tick * 8) % 80) - 40, 60, 10, H);
+  /* 柱子（竹节） */
+  for (const p of poles) {
+    drawBamboo(ctx, p.x - 20, 0, 40, p.cy - p.gap / 2, true);
+    drawBamboo(ctx, p.x - 20, p.cy + p.gap / 2, 40, H - GROUND - (p.cy + p.gap / 2), false);
+  }
+  /* 地面 */
+  ctx.fillStyle = '#123528';
+  ctx.fillRect(0, H - GROUND, W, GROUND);
+  ctx.fillStyle = 'rgba(255,255,255,.06)';
+  for (let i = 0; i < 12; i++) ctx.fillRect((i * 40 - (tick * 40) % 40), H - GROUND + 8, 20, 4);
+  /* 小猴 */
+  ctx.save();
+  ctx.translate(80, bird.y);
+  ctx.rotate(Math.max(-0.5, Math.min(1, bird.v / 500)));
+  ctx.font = '28px "Segoe UI Emoji", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(over ? '😵' : '🐒', 0, 0);
+  ctx.restore();
+  /* 分数 */
+  ctx.font = 'bold 34px sans-serif';
+  ctx.fillStyle = 'rgba(240,198,116,.95)';
+  ctx.textAlign = 'center';
+  ctx.strokeStyle = 'rgba(0,0,0,.5)'; ctx.lineWidth = 4;
+  ctx.strokeText(String(score), W / 2, 60);
+  ctx.fillText(String(score), W / 2, 60);
+  if (!started) {
+    ctx.font = '16px sans-serif';
+    ctx.fillStyle = '#b6c9c6';
+    ctx.fillText('点击屏幕起飞', W / 2, H / 2 + 60);
+  }
+}
+function drawBamboo(ctx, x, y, w, h, capBottom) {
+  const g = ctx.createLinearGradient(x, 0, x + w, 0);
+  g.addColorStop(0, '#3f7a4a'); g.addColorStop(.5, '#5aa05e'); g.addColorStop(1, '#2c5c38');
+  ctx.fillStyle = g;
+  ctx.fillRect(x, y, w, h);
+  /* 竹节 */
+  ctx.fillStyle = 'rgba(0,0,0,.25)';
+  for (let yy = y + 26; yy < y + h; yy += 34) ctx.fillRect(x, yy, w, 3);
+  /* 端帽 */
+  ctx.fillStyle = '#6db26f';
+  ctx.fillRect(x - 3, capBottom ? y + h - 10 : y, w + 6, 10);
+}
+function loop(t) {
+  requestAnimationFrame(loop);
+  const dt = Math.min(0.033, (t - tPrev) / 1000 || 0.016);
+  tPrev = t;
+  tick += dt;
+  step(dt);
+  draw();
+  setStatus(over ? `结束 · 本局 ${score} · 最佳 ${best}` : `分数 ${score} · 最佳 ${best}`);
+}
+function refreshActions() {
+  shell.actions.textContent = '';
+  shell.actions.appendChild(C.h('button', { class: 'btn primary', text: '重新开始', onclick: reset }));
+}
+layout();
+reset();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
