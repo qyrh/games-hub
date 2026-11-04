@@ -384,11 +384,12 @@
       }));
     });
     const back = opts.noBack ? null : h('button', { class: 'back', onclick: () => location.href = opts.backHref || 'index.html' }, '‹ 中心');
-    app.appendChild(h('header', { class: 'appbar' },
+    const appbar = h('header', { class: 'appbar' },
       back,
       h('h1', { text: opts.title || '棋牌游戏中心' }),
       actionsEl
-    ));
+    );
+    app.appendChild(appbar);
     const main = h('main', { class: 'main', id: 'main' });
     app.appendChild(main);
     const status = h('footer', { class: 'statusbar', id: 'status' });
@@ -397,7 +398,7 @@
     const acts = h('div', { class: 'actions', id: 'actions' });
     app.appendChild(acts);
     document.body.appendChild(app);
-    return { app, main, status, actions: acts };
+    return { app, appbar, main, status, actions: acts };
   };
 
   /* ---------- 结果浮层 ---------- */

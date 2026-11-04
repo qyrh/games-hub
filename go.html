@@ -265,15 +265,43 @@ function genCandidates(bd, color, n, cap) {
 }
 
 const LEVELS = {
-  easy:   { label: '入门', cap: 8, noise: 260, timeMs: 80 },
-  normal: { label: '中级', cap: 12, noise: 90, timeMs: 180 },
-  hard:   { label: '高级', cap: 16, noise: 0, timeMs: 320, deep: 4 },
-  master: { label: '高手', cap: 20, noise: 0, timeMs: 550, deep: 6 }
+  easy:   { label: '入门', cap: 8, noise: 260, timeMs: 80, deep: 0 },
+  normal: { label: '中级', cap: 12, noise: 90, timeMs: 200, deep: 4 },
+  hard:   { label: '高级', cap: 16, noise: 0, timeMs: 380, deep: 5 },
+  master: { label: '高手', cap: 20, noise: 0, timeMs: 650, deep: 6 }
 };
 
 function aiMove(bd, color, koPt, lvKey, n) {
   n = n || N;
   const lv = LEVELS[lvKey];
+  /* —— 战术层：杀敌块 / 救己块（所有难度）—— */
+  if (lvKey !== 'easy') {
+    const seen = new Set();
+    /* 1) 杀：敌方 ≤2 气块（大的优先，最多读 2 块） */
+    const targets = [];
+    for (let p = 0; p < n * n; p++) {
+      if (bd[p] !== opp(color) || seen.has(p)) continue;
+      const g = groupInfo(bd, p, n);
+      g.stones.forEach(s => seen.add(s));
+      if (g.libs.length <= 2) targets.push({ p: g.stones[0], size: g.stones.length });
+    }
+    targets.sort((a, b) => b.size - a.size);
+    for (const t of targets.slice(0, 2)) {
+      const kill = readKill(bd, t.p, n, 220);
+      if (kill >= 0) return { p: kill, why: 'readKill' };
+    }
+    /* 2) 救：己方 ≤2 气块（≥2 子） */
+    const mySeen = new Set();
+    for (let p = 0; p < n * n; p++) {
+      if (bd[p] !== color || mySeen.has(p)) continue;
+      const g = groupInfo(bd, p, n);
+      g.stones.forEach(s => mySeen.add(s));
+      if (g.libs.length <= 2 && g.stones.length >= 2) {
+        const save = readSave(bd, g.stones[0], n);
+        if (save >= 0) return { p: save, why: 'readSave' };
+      }
+    }
+  }
   const cands = genCandidates(bd, color, n, lv.cap);
   if (!cands.length) {
     let any = false;
@@ -283,15 +311,15 @@ function aiMove(bd, color, koPt, lvKey, n) {
   }
   let best = cands[0];
   if (best.v < 14) return { pass: true };       // 无有价值大点 → 虚着
-  /* 2 层验证：对前 K 名候选，模拟对手最强回应后重估（hard/master） */
-  if (lv.deep) {
-    const K = Math.min(lv.deep, cands.length);
+  /* 2 层验证：全难度（easy 除外），前 4-6 名候选模拟对手最强回应 */
+  if (lv.deep !== 0) {
+    const K = Math.min(lv.deep || 4, cands.length);
     for (let i = 0; i < K; i++) {
       const c = cands[i];
       const bd2 = bd.slice();
       const r = tryMove(bd2, c.p, color, koPt, n);
       if (!r) { c.v -= 1e4; continue; }
-      const replies = genCandidates(bd2, opp(color), n, 8);
+      const replies = genCandidates(bd2, opp(color), n, 6);
       const worst = replies.length ? replies[0].v : 0;
       c.v2 = c.v - worst * 0.55;
       if (r.captured.length) c.v2 += r.captured.length * 120;   // 提子净得
@@ -350,14 +378,17 @@ function scoreBoard(bd, n) {
 }
 
 /* ================= 死活/吃子残局（tsumego）=================
-   局部 α-β minimax：黑目标是提掉目标白块，白目标是出逃（气≥4）
+   局部 α-β：攻击方(attacker，默认黑)目标是提掉目标块，防守方目标是出逃（气≥4）
    候选仅取"目标块邻域 + 气位邻域"相关点，含 pass 兜底 */
 let TS_NODES = 0;
-function tsumegoSearch(bd, region, targetPt, turn, koPt, depth, n, deadline, alphaIn, betaIn) {
+function tsumegoSearch(bd, region, targetPt, turn, koPt, depth, n, deadline, alphaIn, betaIn, attacker) {
+  if (attacker === undefined) attacker = BLACK;
   const t0 = targetPt;
-  if (bd[t0] !== WHITE) return { score: 1000000 - (24 - depth) };    // 白块被提：黑胜
+  const defColor = bd[t0] === EMPTY ? (attacker === BLACK ? WHITE : BLACK) : bd[t0];
+  if (bd[t0] !== attacker && bd[t0] !== EMPTY && bd[t0] !== defColor) { /* 异色残留 */ }
+  if (bd[t0] === EMPTY || bd[t0] === attacker) return { score: 1000000 - (24 - depth) };    // 目标被提：攻击方胜
   const g = groupInfo(bd, t0, n);
-  if (g.libs.length >= 4) return { score: -1000000 + (24 - depth) }; // 白出头：黑负
+  if (g.libs.length >= 4) return { score: -1000000 + (24 - depth) }; // 防守方出头
   if (depth <= 0) return { score: g.libs.length >= 3 ? -80000 : (3 - g.libs.length) * 20000 - 1000 };
   TS_NODES++;
   if ((TS_NODES & 127) === 0 && C.now() > deadline) throw { abort: true };
@@ -369,7 +400,7 @@ function tsumegoSearch(bd, region, targetPt, turn, koPt, depth, n, deadline, alp
   for (const l of g.libs) { cand.add(l); for (const q of neighbors(l, n)) cand.add(q); }
   const cands = [...cand].filter(p => bd[p] === EMPTY && region.includes(p));
   cands.sort((a, b) => (g.libs.includes(b) ? 1 : 0) - (g.libs.includes(a) ? 1 : 0));  // 紧气点优先
-  const maximizing = turn === BLACK;
+  const maximizing = turn === attacker;
   let bestScore = maximizing ? -Infinity : Infinity, bestMove = null;
   for (const p of [...cands, -1]) {
     const bd2 = bd.slice();
@@ -379,7 +410,7 @@ function tsumegoSearch(bd, region, targetPt, turn, koPt, depth, n, deadline, alp
       if (!r) continue;
       nko = r.newKo >= 0 ? r.newKo : -1;
     }
-    const sub = tsumegoSearch(bd2, region, targetPt, opp(turn), nko, depth - 1, n, deadline, alpha, beta);
+    const sub = tsumegoSearch(bd2, region, targetPt, opp(turn), nko, depth - 1, n, deadline, alpha, beta, attacker);
     if (maximizing) {
       if (sub.score > bestScore) { bestScore = sub.score; bestMove = p; }
       if (bestScore > alpha) alpha = bestScore;
@@ -391,10 +422,76 @@ function tsumegoSearch(bd, region, targetPt, turn, koPt, depth, n, deadline, alp
   }
   if (bestScore === -Infinity || bestScore === Infinity) {
     /* 所有候选非法（罕见）→ 视作停着 */
-    const sub = tsumegoSearch(bd.slice(), region, targetPt, opp(turn), -1, depth - 1, n, deadline, alpha, beta);
+    const sub = tsumegoSearch(bd.slice(), region, targetPt, opp(turn), -1, depth - 1, n, deadline, alpha, beta, attacker);
     return { score: sub.score, move: -1 };
   }
   return { score: bestScore, move: bestMove };
+}
+
+/* —— 实战杀活读取（AI 用） —— */
+/* 目标块 3 格邻域作为读取区域 */
+function nearRegion(bd, targetPt, n, dist) {
+  dist = dist || 3;
+  const g = groupInfo(bd, targetPt, n);
+  const set = new Set();
+  const x0 = targetPt % n, y0 = (targetPt / n) | 0;
+  for (let dy = -dist; dy <= dist; dy++) for (let dx = -dist; dx <= dist; dx++) {
+    const nx = x0 + dx, ny = y0 + dy;
+    if (nx < 0 || nx >= n || ny < 0 || ny >= n) continue;
+    set.add(ny * n + nx);
+  }
+  for (const s of g.stones) set.add(s);
+  return [...set];
+}
+/* readKill：attacker 先手能否提掉 bd[targetPt] 块。返回杀着点或 -1 */
+function readKill(bd, targetPt, n, budgetMs) {
+  const target = bd[targetPt];
+  if (!target) return -1;
+  const attacker = 3 - target;
+  const region = nearRegion(bd, targetPt, n, 3);
+  try {
+    const r = tsumegoSearch(bd.slice(), region, targetPt, attacker, -1, 10, n, C.now() + (budgetMs || 240), undefined, undefined, attacker);
+    if (r && r.score >= 900000 && r.move >= 0) return r.move;
+  } catch (e) { /* 超时 */ }
+  return -1;
+}
+/* readSave：我方 1-2 气块的最强逃着。返回点或 -1 */
+function readSave(bd, targetPt, n) {
+  const color = bd[targetPt];
+  if (!color) return -1;
+  const g = groupInfo(bd, targetPt, n);
+  if (g.libs.length >= 3) return -1;
+  let best = -1, bestLibs = g.libs.length;
+  const tryPts = new Set([...g.libs]);
+  for (const l of g.libs) for (const q of neighbors(l, n)) if (bd[q] === EMPTY) tryPts.add(q);
+  for (const p of tryPts) {
+    const bd2 = bd.slice();
+    const r = tryMove(bd2, p, color, -1, n);
+    if (!r) continue;
+    if (bd2[targetPt] !== color) continue;                       // 被反提
+    const g2 = groupInfo(bd2, targetPt, n);
+    if (g2.libs.length > bestLibs && g2.libs.length >= 3) {
+      /* 对手一手还能否杀我（浅查 1 层）：所有邻块气 ≥2 */
+      let safe = true;
+      for (const q of neighbors(targetPt, n)) {
+        if (bd2[q] === 3 - color) {
+          const gg = groupInfo(bd2, q, n);
+          if (gg.libs.length === 1) { safe = false; break; }
+        }
+      }
+      if (safe) { best = p; bestLibs = g2.libs.length; }
+    }
+  }
+  return best;
+}
+/* 认输判定：中盘后差距 ≥ 棋盘 30% */
+function shouldResign(bd, n, moveCount, aiColor) {
+  if (moveCount < Math.floor(n * n * 0.3)) return false;
+  const sc = scoreBoard(bd, n);
+  const komi = n === 9 ? 5.5 : 6.5;
+  const ai = aiColor === BLACK ? sc.black : sc.white + komi;
+  const hu = aiColor === BLACK ? sc.white + komi : sc.black;
+  return (hu - ai) >= n * n * 0.3;
 }
 
 /* ================= UI ================= */
@@ -499,6 +596,7 @@ canvas.addEventListener('pointerdown', e => {
   if (bd[p] !== EMPTY) return;
   const r = tryMove(bd, p, humanColor, koPt);
   if (!r) { C.toast('这里不能落子（自杀或劫争）'); C.sfx.bad(); return; }
+  pushSnap();
   koPt = r.newKo; lastMove = p; moveCount++; passCount = 0;
   r.captured.length ? C.sfx.capture() : C.sfx.place();
   draw();
@@ -508,18 +606,66 @@ canvas.addEventListener('pointerdown', e => {
 
 function setStatus(html) { shell.status.innerHTML = html; }
 
+/* —— 悔棋快照栈 —— */
+let snapStack = [];
+function pushSnap() {
+  snapStack.push({ bd: bd.slice(), koPt, moveCount, lastMove, passCount });
+  if (snapStack.length > 80) snapStack.shift();
+}
+function undoGo() {
+  if (busy) return;
+  if (mode === 'puzzle') { C.toast('残局模式不支持悔棋'); return; }
+  if (!snapStack.length) { C.toast('没有可悔的棋'); return; }
+  gameOver = false; territory = null; passCount = 0;
+  let st = snapStack.pop();
+  const myTurnParity = humanColor === BLACK ? 0 : 1;
+  while (st.moveCount % 2 !== myTurnParity && snapStack.length) st = snapStack.pop();
+  bd = st.bd.slice(); koPt = st.koPt; moveCount = st.moveCount; lastMove = st.lastMove; passCount = st.passCount;
+  draw();
+  setStatus('已悔棋 · 轮到你落子');
+  C.sfx.click();
+}
+
 function aiTurn() {
   if (gameOver) return;
   const color = opp(humanColor);
+  /* 认输判定：中盘以后差距过大 */
+  if (shouldResign(bd, N, moveCount, color)) {
+    gameOver = true;
+    draw();
+    C.sfx.lose();
+    C.result({
+      win: true,
+      title: '🏳️ AI 认输',
+      detail: `<p style="text-align:center">中盘差距过大，AI 投子认负。<br>用时 ${moveCount} 手</p>`,
+      again: () => newGame(N)
+    });
+    setStatus('<span class="win">AI 投子认负！</span>');
+    return;
+  }
+  /* 玩家已停着且 AI 领先 → 停着收官终局 */
+  if (passCount === 1 && mode === 'free') {
+    const sc = scoreBoard(bd, N);
+    const komi = N === 9 ? 5.5 : 6.5;
+    const ai = color === BLACK ? sc.black : sc.white + komi;
+    const hu = color === BLACK ? sc.white + komi : sc.black;
+    if (ai > hu) {
+      passCount++;
+      setStatus('AI 停着收官（领先）· 双方停着，数子');
+      return endByScore();
+    }
+  }
   const mv = aiMove(bd, color, koPt, diffKey, N);
   if (mv.pass) {
     passCount++;
-    setStatus('AI 虚着（Pass）' + (passCount >= 2 ? ' · 双方停着，开始数子' : ' · 你可继续或停着'));
-    if (passCount >= 2) return endByScore();
+    /* 玩家已停着：AI 若领先也停着收官终局 */
+    if (passCount >= 2) { setStatus('双方停着 · 开始数子'); return endByScore(); }
+    setStatus('AI 虚着（Pass）· 你可继续或「停着」终局');
     return;
   }
   const r = tryMove(bd, mv.p, color, koPt);
   if (!r) { passCount++; if (passCount >= 2) return endByScore(); return; }
+  pushSnap();
   koPt = r.newKo; lastMove = mv.p; moveCount++; passCount = 0;
   r.captured.length ? C.sfx.capture() : C.sfx.place();
   draw();
@@ -539,16 +685,32 @@ function endByScore() {
   const sc = scoreBoard(bd, N);
   const komi = N === 9 ? 5.5 : 6.5;
   const bTotal = sc.black, wTotal = sc.white + komi;
-  /* 领地可视化 */
+  /* 领地可视化（死子感知：死子格参与空点归属） */
+  const inf = influence(bd, N);
+  const deadSet = new Set();
+  {
+    const gseen = new Uint8Array(N * N);
+    for (let p0 = 0; p0 < N * N; p0++) {
+      if (!bd[p0] || gseen[p0]) continue;
+      const g = groupInfo(bd, p0, N);
+      let sum = 0;
+      for (const s of g.stones) { gseen[s] = 1; sum += inf[s]; }
+      const avg = sum / g.stones.length;
+      const sg = bd[p0] === BLACK ? 1 : -1;
+      if (avg * sg < -8.5) for (const s of g.stones) deadSet.add(s);
+    }
+  }
+  const bd2 = new Uint8Array(bd);
+  deadSet.forEach(p => bd2[p] = EMPTY);
   territory = new Uint8Array(N * N);
   const seen = new Uint8Array(N * N);
   for (let p = 0; p < N * N; p++) {
-    if (bd[p]) { territory[p] = bd[p]; continue; }
+    if (bd2[p]) { territory[p] = bd2[p]; continue; }
     if (seen[p]) continue;
     const region = [p]; seen[p] = 1;
     let tB = false, tW = false;
     for (let i = 0; i < region.length; i++) for (const q of neighbors(region[i])) {
-      if (bd[q] === BLACK) tB = true; else if (bd[q] === WHITE) tW = true;
+      if (bd2[q] === BLACK) tB = true; else if (bd2[q] === WHITE) tW = true;
       else if (!seen[q]) { seen[q] = 1; region.push(q); }
     }
     if (tB && !tW) for (const q of region) territory[q] = BLACK;
@@ -565,11 +727,18 @@ function endByScore() {
   setStatus(`终局：黑 ${bTotal} : 白 ${wTotal}`);
 }
 
+function setGoTitle(t) {
+  const h1 = document.querySelector('.appbar h1');
+  if (h1) h1.textContent = t;
+}
+
 function newGame(n) {
-  if (n) { N = n; shell.appbar.querySelector('h1').textContent = `围棋 · ${N}路`; }
+  if (n) { N = n; }
+  setGoTitle(`围棋 · ${N}路`);
   bd = new Uint8Array(N * N);
   koPt = -1; moveCount = 0; passCount = 0; gameOver = false; territory = null; lastMove = -1;
   mode = 'free'; puzzle = null;
+  snapStack = [];
   refreshActions(); layout();
   setStatus(`你执${humanColor === BLACK ? '黑' : '白'}先行 · 提子/劫争规则完整`);
 }
@@ -740,7 +909,7 @@ function loadPuzzleBoard(pz) {
   pz.region = region;
   pz.gTarget = toGlobal(pz, pz.targetPt);
   koPt = -1; lastMove = -1; gameOver = false; territory = null;
-  shell.appbar.querySelector('h1').textContent = '围棋 · 死活残局';
+  setGoTitle('围棋 · 死活残局');
   layout();
 }
 async function startPuzzle(level) {
@@ -775,9 +944,11 @@ function refreshActions() {
   shell.actions.textContent = '';
   if (mode === 'free') {
     shell.actions.appendChild(C.h('button', { class: 'btn primary', text: '新对局', onclick: () => newGame(N) }));
+    shell.actions.appendChild(C.h('button', { class: 'btn', text: '悔棋', onclick: undoGo }));
+    shell.actions.appendChild(C.h('button', { class: 'btn', text: '停着', onclick: humanPass }));
+    shell.actions.appendChild(C.h('button', { class: 'btn', text: '终局数子', onclick: () => { if (!gameOver) endByScore(); } }));
     shell.actions.appendChild(C.h('button', { class: 'btn', text: '9/13路', onclick: () => newGame(N === 9 ? 13 : 9) }));
     shell.actions.appendChild(C.h('button', { class: 'btn', text: '死活残局', onclick: () => startPuzzle(C.store.get('go.pzLevel', 1)) }));
-    shell.actions.appendChild(C.h('button', { class: 'btn ghost', text: '停着', onclick: humanPass }));
   } else {
     shell.actions.appendChild(C.h('button', { class: 'btn primary', text: '换一题', onclick: () => startPuzzle(puzzle.level) }));
     shell.actions.appendChild(C.h('button', { class: 'btn', text: '下一关', onclick: () => startPuzzle(puzzle.level + 1) }));
@@ -796,8 +967,9 @@ function cycleDiff() {
 
 function showRules() {
   C.modal({ title: '围棋 · 规则与玩法', html: `
-  <h3>规则</h3><p>9/13 路。气尽提子、自杀禁手、简单劫（禁止立即回提）。双方连续停着即数子，中国规则近似（子 + 独占空），9 路贴 5.5 目、13 路贴 6.5 目。</p>
-  <h3>AI</h3><p>影响力辐射评估 + 战术着法（提子/打吃/逃子/连接）+ 候选剪枝，四档棋力，响应 < 0.6 秒。</p>
+  <h3>规则</h3><p>9/13 路。气尽提子、自杀禁手、简单劫（禁止立即回提）。双方连续停着（或点「终局数子」）即数子：中国规则近似（子 + 独占空 + <b>死子判定</b>），9 路贴 5.5 目、13 路贴 6.5 目。</p>
+  <h3>操作</h3><p><b>悔棋</b>回退你与 AI 各一手 · <b>停着</b>轮空一手 · <b>终局数子</b>随时强制收官 · AI 中盘差距过大会<b>认输</b>；你停着后若 AI 领先它会立即收官。</p>
+  <h3>AI</h3><p>KataGo 风格：影响力势力评估 + 策略先验（占角/挂角/拆边）+ 征子读取 + 自送吃规避 + <b>局部杀活深度读取</b>（杀敌 2 气块 / 救己弱块）+ 全难度 2 层验证。四档棋力。</p>
   <h3>死活残局</h3><p>程序生成局部吃子题（双叫吃、关门吃、征子、扑等结构），经局部 minimax <b>深度验证黑先可提且多数唯一解</b>。红圈标出目标白块，吃掉即胜；一手走错立即判负。</p>` });
 }
 
