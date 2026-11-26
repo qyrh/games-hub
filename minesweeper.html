@@ -145,8 +145,9 @@ let bd = buildBoard((C.rand() * 1e9) >>> 0);
 let scores = [0, 0], lives = [3, 3], turn = 0, over = false, busy = false;
 let lastP = [-1, -1];
 const vsRow = C.h('div', { class: 'vsRow' });
-const vsMe = C.h('div', { class: 'vs', html: '你 <b id="s1">0</b> · <span class="heart" id="l1">❤❤❤</span>' });
-const vsAI = C.h('div', { class: 'vs', html: 'AI <b id="s2">0</b> · <span class="heart" id="l2">❤❤❤</span>' });
+/* C.h 不支持 html: 属性（会被当成普通 attribute），记分元素必须真正写进 DOM，否则 render() 取不到 s1/s2/l1/l2 */
+const vsMe = C.h('div', { class: 'vs' }); vsMe.innerHTML = '你 <b id="s1">0</b> · <span class="heart" id="l1">❤❤❤</span>';
+const vsAI = C.h('div', { class: 'vs' }); vsAI.innerHTML = 'AI <b id="s2">0</b> · <span class="heart" id="l2">❤❤❤</span>';
 vsRow.append(vsMe, vsAI);
 const gridEl = C.h('div', { id: 'grid' });
 gridEl.style.setProperty('--cs', 'min(7.4vw, 34px)');
